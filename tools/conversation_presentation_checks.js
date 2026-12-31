@@ -68,6 +68,19 @@ async (page,fixture={})=>{
         stage.dispatchEvent(new Event('touchend'));
       });
       await check(()=>$('presentationImage').width<=$('presentationStage').clientWidth && $('presentationImage').height<=$('presentationStage').clientHeight,'Pinching must zoom out far enough to see the whole diagram');
+      await page.evaluate(()=>{
+        const stage=$('presentationStage'),bounds=stage.getBoundingClientRect(),x=bounds.left+bounds.width/2,y=bounds.top+bounds.height/2;
+        for(const [type,distance] of [['touchstart',40],['touchmove',160]]) {
+          const event=new Event(type,{bubbles:true,cancelable:true});
+          Object.defineProperty(event,'touches',{value:[{clientX:x-distance/2,clientY:y},{clientX:x+distance/2,clientY:y}]});
+          stage.dispatchEvent(event);
+        }
+        stage.dispatchEvent(new Event('touchend'));
+      });
+      await check(()=>{
+        const image=$('presentationImage').getBoundingClientRect(),stage=$('presentationStage').getBoundingClientRect();
+        return Math.abs(image.top+image.height/2-stage.top-stage.height/2)<3 && Math.abs(image.left+image.width/2-stage.left-stage.width/2)<3;
+      },'Zooming a centered overview must keep its center in view');
       await page.getByRole('button',{name:'Show whole diagram',exact:true}).click();
       await check(()=>$('presentationStage').scrollWidth<=$('presentationStage').clientWidth+1 && $('presentationStage').scrollHeight<=$('presentationStage').clientHeight+1,'Fit must include the entire image');
       if(fixture.screenshots)await page.screenshot({path:fixture.screenshots+'/'+(fixture.browser || 'browser')+'-'+scheme+'-'+name+'-maximized.png'});
