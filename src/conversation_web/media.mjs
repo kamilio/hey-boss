@@ -239,6 +239,15 @@ window.HeyBossMedia = {
         },
       }});
       const host=document.createElement('div');host.id='presentationSlides';
+      // Missing or invalid fields use the classic CSS defaults. Only presentation
+      // chrome is styled here; authored images and host-rendered SVG stay intact.
+      const drawingStyle=payload.drawingStyle;
+      if(drawingStyle && typeof drawingStyle==='object' && !Array.isArray(drawingStyle)) {
+        for(const key of ['ink','fill','paper'])if(typeof drawingStyle[key]==='string' && /^#[\da-f]{6}$/i.test(drawingStyle[key]))host.style.setProperty('--slide-'+key,drawingStyle[key]);
+        const font=drawingStyle.fontFamily;
+        if(typeof font==='string' && font.length<=160 && /^[a-z\d ,\-]+$/i.test(font) && CSS.supports('font-family',font))host.style.setProperty('--slide-font',font);
+        if(Number.isFinite(drawingStyle.strokeWidth) && drawingStyle.strokeWidth>0 && drawingStyle.strokeWidth<=20)host.style.setProperty('--slide-stroke',drawingStyle.strokeWidth+'px');
+      }
       host.innerHTML='<div class="slide-viewport"><div class="slide-canvas"></div></div><nav class="slide-navigation" aria-label="Slide navigation"><button type="button" aria-label="Previous slide">‹</button><span role="status" aria-live="polite"></span><button type="button" aria-label="Next slide">›</button></nav>';
       const canvas=host.querySelector('.slide-canvas'),pages=[],refs=new Map(),snapshot=[];
       sources.forEach((slide,i)=>{
@@ -279,7 +288,7 @@ window.HeyBossMedia = {
           if(deck!==current)return text;
           pages.forEach((page,i)=>{
             for(const element of page.querySelectorAll('.slide-circuit')) {
-              const instance=window.HeyBossCircuits.mount(element,embeds[Number(element.dataset.circuit)]);
+              const instance=window.HeyBossCircuits.mount(element,embeds[Number(element.dataset.circuit)],drawingStyle);
               instance.setActive(active && current.index===i+1);current.circuits.push({instance,element,index:i+1});
             }
           });
@@ -321,7 +330,7 @@ window.HeyBossMedia = {
           source=data.falstad;
           await loadCircuits();
           if(source!==data.falstad || get('presentationCircuit')!==host)return;
-          circuit=window.HeyBossCircuits.mount(host,data.falstad);circuit.setActive(active);renderCues();
+          circuit=window.HeyBossCircuits.mount(host,data.falstad,next.drawingStyle);circuit.setActive(active);renderCues();
         } else {
           const url=data.src || (data.svg?'data:image/svg+xml;base64,'+data.svg:data.png?'data:image/png;base64,'+data.png:null);
           if(!url){failed();return;}

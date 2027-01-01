@@ -59,6 +59,8 @@ const server=http.createServer((req,res)=>{
         assert.equal(classic.border,'3px');assert.equal(classic.accent,'rgb(79, 70, 206)');
         await page.evaluate(slides=>media.show({kind:'Slides',id:'custom-style'},{slides}),encode({...styled,drawingStyle}));
         assert.deepEqual(await slideAppearance(),{font:'Georgia, serif',ink:'rgb(32, 60, 88)',paper:'rgb(255, 249, 232)',fill:'rgb(237, 245, 255)',quote:'rgb(32, 60, 88)',border:'4px',accent:'rgb(32, 60, 88)',image:payload.assets['diagram.svg']});
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'partial-style'},{slides}),encode({...styled,drawingStyle:{paper:'#ffffff'}}));
+        assert.deepEqual(await slideAppearance(),{...classic,paper:'rgb(255, 255, 255)'},'Unspecified style fields retain classic values');
         for(const invalid of [null,'bad',{fontFamily:'serif; color:red',ink:'url(https://remote.invalid/ink)',paper:'var(--bad)',fill:'red',strokeWidth:-1},{fontFamily:'"Georgia"',ink:'#123',fill:[],paper:{},strokeWidth:'4'}]) {
           await page.evaluate(slides=>media.show({kind:'Slides',id:'invalid-style'},{slides}),encode({...styled,drawingStyle:invalid}));
           assert.deepEqual(await slideAppearance(),classic,'Invalid style must retain classic appearance');
@@ -272,10 +274,12 @@ const server=http.createServer((req,res)=>{
         });
         await phone.route('**/circuits.js',route=>route.fulfill({contentType:'text/javascript',body:'window.circuitStyles=[];window.HeyBossCircuits={mount(root,source,style){circuitStyles.push(style);return {setActive(){},mark(){},dispose(){}}},mountMarkdown(){}};'}));
         await phone.goto(origin+'/phone');
+        await phone.waitForFunction(()=>window.circuitStyles?.length===1);
+        await phone.evaluate(()=>maximizeConversation());
         await phone.waitForFunction(()=>window.circuitStyles?.length===2);
         assert.deepEqual(await phone.evaluate(()=>circuitStyles),[drawingStyle,drawingStyle],'Phone inline and presentation circuits receive visual metadata');
         await phone.close();
-        console.log(name+': snapshots, references, early cues, image regions, zoom, cue auto-pan, manual pan, hidden/resize, navigation, 4 layouts, SVG security, circuits and cleanup passed');
+        console.log(name+': snapshots, references, early cues, image regions, zoom, cue auto-pan, manual pan, hidden/resize, navigation, 4 layouts, SVG security, safe styles, classic reset, phone/embedded circuits and cleanup passed');
       } finally {await browser.close();}
     }
   } finally {server.close();}

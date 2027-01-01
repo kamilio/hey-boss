@@ -546,7 +546,7 @@ function renderState(s,cached=false) {
           if(r.falstad!=null){
             await import('/circuits.js');if(!card.isConnected)return;
             const host=document.createElement('div');b.replaceWith(host);
-            window.HeyBossCircuits.mount(host,r.falstad);card.circuitSource=r.falstad;delete card.loadImage;
+            window.HeyBossCircuits.mount(host,r.falstad,card.visual.drawingStyle);card.circuitSource=r.falstad;delete card.loadImage;
             if(presentationMedia===card)displayPresentationCircuit(card);return;
           }
           const img=document.createElement('img'); img.alt=caption.textContent;
