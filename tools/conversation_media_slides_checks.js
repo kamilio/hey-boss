@@ -72,10 +72,43 @@ const server=http.createServer((req,res)=>{
         await page.evaluate(slides=>media.show({kind:'Slides',id:'reset-style'},{slides}),encode(styled));
         assert.deepEqual(await slideAppearance(),classic,'Style must not leak to the next deck');
         assert.deepEqual(await headingTypography(),classicHeading,'Custom typography must not leak to the next deck');
-        // Classic and custom-font decks must fit wide tables, including after phone reflow.
+        assert.equal(await page.evaluate(()=>[...document.fonts].some(font=>/^"?Gallery Ink"?$/.test(font.family))),false,'Classic and custom decks must not load Gallery Ink');
+        const sketchStyle={...drawingStyle,fontFamily:'Gallery Ink, Chalkboard SE, Bradley Hand, Segoe Print, Comic Sans MS, cursive'};
+        const gallery={markdown:'# A little ink, a clear idea\n\nHandwritten slides should feel warm and stay easy to read.\n\n- Think in pictures\n- Keep the details that matter\n- Leave room for the next idea\n\n> Café, naïve, résumé — 0123456789',drawingStyle:sketchStyle};
+        await page.evaluate(slides=>{
+          const load=FontFace.prototype.load;
+          window.galleryFontRequested=0;window.galleryReadyResolved=false;
+          window.restoreGalleryInk=()=>{FontFace.prototype.load=load;};
+          FontFace.prototype.load=function(){
+            if(!/^"?Gallery Ink"?$/.test(this.family))return load.call(this);
+            if(++galleryFontRequested>1)return load.call(this);
+            return new Promise(resolve=>{window.releaseGalleryInk=()=>resolve(load.call(this));});
+          };
+          window.galleryReady=media.show({kind:'Slides',id:'gallery'},{slides}).then(snapshot=>{galleryReadyResolved=true;return snapshot;});
+        },encode(gallery));
+        await page.waitForFunction(()=>galleryFontRequested===1);
+        assert.equal(await page.evaluate(()=>galleryReadyResolved),false,'Slide readiness must wait for Gallery Ink');
+        assert.equal(await page.evaluate(async()=>{
+          releaseGalleryInk();await galleryReady;
+          const canvas=document.querySelector('.slide-canvas').getBoundingClientRect(),content=document.querySelector('.slide-content').getBoundingClientRect();
+          return content.top>=canvas.top && content.bottom<=canvas.bottom && content.left>=canvas.left && content.right<=canvas.right;
+        }),true,'Slide content must fit as soon as the delayed font is ready');
+        assert.deepEqual(await page.evaluate(()=>[...document.fonts].filter(font=>/^"?Gallery Ink"?$/.test(font.family)).map(font=>font.status)),['loaded']);
+        assert.match(await page.locator('.slide-page').evaluate(element=>getComputedStyle(element).fontFamily),/^"?Gallery Ink"?,/);
+        assert.equal(await page.evaluate(()=>{
+          const context=document.createElement('canvas').getContext('2d');
+          context.font='40px "Gallery Ink", monospace';const ink=context.measureText('Handwritten gallery').width;
+          context.font='40px monospace';return ink!==context.measureText('Handwritten gallery').width;
+        }),true,'Gallery Ink must provide the rendered glyphs');
+        if(process.env.SLIDES_SCREENSHOT) {
+          await page.screenshot({path:process.env.SLIDES_SCREENSHOT+'-'+name+'-gallery.png'});
+          await page.setViewportSize({width:390,height:844});await page.evaluate(()=>media.setActive(true));
+          await page.screenshot({path:process.env.SLIDES_SCREENSHOT+'-'+name+'-gallery-phone.png'});
+        }
+        // Classic, custom and loaded sketch fonts must fit wide tables after phone reflow.
         const columns=Array.from({length:24},(_,i)=>'Column '+i);
         const typography={markdown:'# Café 世界 👩🏽‍💻 — typography\n\n'+[columns,columns.map(()=> '---'),columns.map(()=> 'Wrapped bounds')].map(row=>'| '+row.join(' | ')+' |').join('\n')};
-        for(const style of [undefined,drawingStyle]) for(const [width,height] of [[1200,800],[390,844],[844,390]]) {
+        for(const style of [undefined,drawingStyle,sketchStyle]) for(const [width,height] of [[1200,800],[390,844],[844,390]]) {
           await page.setViewportSize({width,height});
           await page.evaluate(slides=>media.show({kind:'Slides',id:'font-bounds'},{slides}),encode({...typography,drawingStyle:style}));
           await page.evaluate(()=>media.setActive(true));
@@ -85,8 +118,9 @@ const server=http.createServer((req,res)=>{
               const bounds=element.getBoundingClientRect();
               return bounds.left>=canvas.left-1 && bounds.right<=canvas.right+1 && bounds.top>=canvas.top-1 && bounds.bottom<=canvas.bottom+1;
             });
-          }),true,`${name} ${style?'custom':'classic'} ${width}×${height}: text and table bounds must remain inside the slide`);
+          }),true,`${name} ${style===sketchStyle?'sketch':style?'custom':'classic'} ${width}×${height}: text and table bounds must remain inside the slide`);
         }
+        assert.equal(await page.evaluate(()=>{restoreGalleryInk();return galleryFontRequested;}),1,'Repeated sketch decks reuse the loaded font');
         await page.setViewportSize({width:1200,height:800});
         // An offscreen WKWebView must resolve without animation frames or image loads.
         const snapshot=await page.evaluate(async slides=>{

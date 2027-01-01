@@ -28,6 +28,12 @@ function slideSources(markdown) {
   return slides;
 }
 
+let galleryInkLoading;
+function loadGalleryInk() {
+  // Keep native WKWebView and browser slides offline; decode only for selected decks.
+  return galleryInkLoading??=import('../../assets/fonts/GalleryInk-Regular.woff2').then(({default:font})=>new FontFace('Gallery Ink',font.buffer).load()).then(font=>document.fonts.add(font));
+}
+
 let circuitsLoading;
 function loadCircuits() {
   if(window.HeyBossCircuits)return Promise.resolve();
@@ -290,6 +296,11 @@ window.HeyBossMedia = {
       const pending=cues;navigate(pending.index || 1);cues=pending;renderCues();layout();
       const text=snapshot.join('\n').trim();
       current.ready=(async()=>{
+        if(host.style.getPropertyValue('--slide-font').split(',').some(font=>font.trim().toLowerCase()==='gallery ink')) {
+          await loadGalleryInk();
+          if(deck!==current)return text;
+          layout();
+        }
         if(host.querySelector('.slide-circuit')) {
           await loadCircuits();
           if(deck!==current)return text;
