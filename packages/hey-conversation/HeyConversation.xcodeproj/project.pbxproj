@@ -42,6 +42,7 @@
 		8932FBD1045D3F8B9CA90723 /* VoiceAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F1128703FB107A9FAA0385B /* VoiceAudio.swift */; };
 		8E6AC8E445CBEFE01EA345CD /* circuits.js in Resources */ = {isa = PBXBuildFile; fileRef = BB250F1A7C59A3CC8DE8C106 /* circuits.js */; };
 		9159340BD4F1464275C2D6B5 /* approval.md in Resources */ = {isa = PBXBuildFile; fileRef = AB827BF901548D8193280C85 /* approval.md */; };
+		9B6DE6C1FB78A433DCF68080 /* GalleryInk-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 0B99FD0B88A2351A5DEA2776 /* GalleryInk-Regular.ttf */; };
 		9EFFAF7943DA40C84712180D /* RichContentUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 720DA3E5FF4F24E400F9A5F9 /* RichContentUITests.swift */; };
 		A1365A7884F417385E4FD541 /* components.css in Resources */ = {isa = PBXBuildFile; fileRef = D89EF9217E641A0899EED33C /* components.css */; };
 		A4FDA4D8B7DC54A14F5923EA /* RecoverySequenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFCCAEBFF098383467DE942F /* RecoverySequenceTests.swift */; };
@@ -92,6 +93,7 @@
 		043132022F19CFA6CD9E8ED3 /* AttachmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentTests.swift; sourceTree = "<group>"; };
 		080F8898795B58C7F9B36E08 /* ProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtocolTests.swift; sourceTree = "<group>"; };
 		088D50A937736000357F46E9 /* HeyConversation.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = HeyConversation.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		0B99FD0B88A2351A5DEA2776 /* GalleryInk-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "GalleryInk-Regular.ttf"; sourceTree = "<group>"; };
 		0D152081064ABD7FB3ADDBCF /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		18CC137E42A6BB981AFB67EA /* AccessibilityUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessibilityUITests.swift; sourceTree = "<group>"; };
 		1B8B6B19BDE862731E09C247 /* ConversationMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationMessage.swift; sourceTree = "<group>"; };
@@ -204,6 +206,7 @@
 				F193075453F6428B7E87955F /* ConversationMedia.swift */,
 				1B8B6B19BDE862731E09C247 /* ConversationMessage.swift */,
 				C41CE05F72EE1D6C4E26C3D5 /* ConversationStore.swift */,
+				0B99FD0B88A2351A5DEA2776 /* GalleryInk-Regular.ttf */,
 				DCB8ED5554E048DC907B864A /* HeyConversationApp.swift */,
 				7A8AA5E00D1A1ED8B8343FBF /* NativeTunnel.swift */,
 				489D9859766D26D5AAC430C7 /* Pairing.swift */,
@@ -414,6 +417,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E19B1CA20B5A4A6E66F5B24A /* Assets.xcassets in Resources */,
+				9B6DE6C1FB78A433DCF68080 /* GalleryInk-Regular.ttf in Resources */,
 				8E6AC8E445CBEFE01EA345CD /* circuits.js in Resources */,
 				A1365A7884F417385E4FD541 /* components.css in Resources */,
 				76FDBB250BF0CC57BBBB092A /* media.css in Resources */,

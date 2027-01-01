@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import CoreText
 
 struct ConversationVisual: Decodable, Identifiable, Equatable {
     var id: String
@@ -58,6 +59,10 @@ struct ConversationDrawingStyle: Decodable, Equatable {
         guard let value, let rgb = UInt32(value.dropFirst(), radix: 16) else { return nil }
         return Color(red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
     }
+    private static let galleryInk: Void = {
+        guard let url = Bundle.main.url(forResource: "GalleryInk-Regular", withExtension: "ttf") else { return }
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+    }()
     func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
         for family in fontFamily?.components(separatedBy: ",") ?? [] {
             let name = family.trimmingCharacters(in: .whitespaces)
@@ -66,6 +71,9 @@ struct ConversationDrawingStyle: Decodable, Equatable {
             case "serif": return .system(size: size, weight: weight, design: .serif)
             case "monospace": return .system(size: size, weight: weight, design: .monospaced)
             case "cursive": return .custom("ChalkboardSE-Regular", fixedSize: size).weight(weight)
+            case "gallery ink":
+                _ = Self.galleryInk
+                fallthrough
             default:
                 if !UIFont.fontNames(forFamilyName: name).isEmpty {
                     let font = UIFont(descriptor: UIFontDescriptor().withFamily(name), size: size)

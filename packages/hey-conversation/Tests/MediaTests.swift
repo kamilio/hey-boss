@@ -3,6 +3,24 @@ import SwiftUI
 @testable import HeyConversation
 
 final class MediaTests: XCTestCase {
+    func testGalleryInkRegistersOnDemandForSlides() throws {
+        let classic = ConversationDrawingStyle()
+        XCTAssertEqual(classic.font(size: 26), .system(size: 26, weight: .regular))
+        let custom = try JSONDecoder().decode(ConversationDrawingStyle.self, from: Data(#"{"fontFamily":"Arial, sans-serif"}"#.utf8))
+        XCTAssertEqual(custom.font(size: 26), .custom("ArialMT", fixedSize: 26).weight(.regular))
+        XCTAssertNil(UIFont(name: "GalleryInk-Regular", size: 26))
+
+        let deck = try JSONDecoder().decode(ConversationSlideDeck.self, from: Data(#"{"markdown":"# Sketch","drawingStyle":{"fontFamily":"Gallery Ink, Chalkboard SE, Bradley Hand, Segoe Print, Comic Sans MS, cursive"}}"#.utf8))
+        let sketch = try XCTUnwrap(deck.drawingStyle)
+        XCTAssertEqual(sketch.font(size: 26), .custom("GalleryInk-Regular", fixedSize: 26).weight(.regular))
+        let face = try XCTUnwrap(UIFont(name: "GalleryInk-Regular", size: 26))
+        XCTAssertEqual(face.familyName, "Gallery Ink")
+        XCTAssertEqual(face.fontName, "GalleryInk-Regular")
+        XCTAssertEqual(sketch.font(size: 36, weight: .bold), .custom(face.fontName, fixedSize: 36).weight(.bold))
+        XCTAssertEqual(classic.font(size: 26), .system(size: 26, weight: .regular))
+        XCTAssertEqual(custom.font(size: 26), .custom("ArialMT", fixedSize: 26).weight(.regular))
+    }
+
     func testDrawingStyleResolvesNativeFontFaces() throws {
         let cursive = try JSONDecoder().decode(ConversationDrawingStyle.self, from: Data(#"{"fontFamily":"MissingFont, cursive"}"#.utf8))
         XCTAssertNotNil(UIFont(name: "ChalkboardSE-Regular", size: 26))
