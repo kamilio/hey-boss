@@ -5,6 +5,42 @@ import Darwin
 @testable import HeyConversation
 
 final class AudioEdgeTests: XCTestCase {
+    func testQuietFallbackRequiresAcknowledgedContinuousMicSilence() throws {
+        let mic = MicrophoneBuffer()
+        func capture(_ sample: Int16, _ count: Int) throws {
+            Array(repeating: sample, count: count).withUnsafeBufferPointer { mic.capture($0) }
+            while mic.queuedBytes > 0 {
+                let packet = try mic.take()
+                XCTAssertFalse(mic.acknowledgedQuiet)
+                try mic.acknowledge(packet.1)
+            }
+        }
+        try capture(0, 56_000)
+        XCTAssertFalse(mic.acknowledgedQuiet, "Leave the full thinking pause intact")
+        try capture(500, 320)
+        try capture(8, 59_999)
+        XCTAssertFalse(mic.acknowledgedQuiet)
+        try capture(8, 1)
+        XCTAssertTrue(mic.acknowledgedQuiet)
+        mic.mute(true); mic.mute(false)
+        XCTAssertFalse(mic.acknowledgedQuiet)
+    }
+
+    @VoiceAudioActor func testRunningEngineWithMissingMicCallbacksRecovers() async throws {
+        let audio = VoiceAudio()
+        defer { audio.stop() }
+        try await audio.start()
+        let engine = try XCTUnwrap(Mirror(reflecting: audio).children.first { $0.label == "engine" }?.value as? AVAudioEngine)
+        engine.inputNode.removeTap(onBus: 0)
+        try await Task.sleep(for: .milliseconds(1300))
+        XCTAssertTrue(engine.isRunning)
+        XCTAssertTrue(try audio.recoverIfNeeded())
+        let before = audio.microphone.queuedBytes
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertGreaterThan(audio.microphone.queuedBytes, before)
+        XCTAssertFalse(try audio.recoverIfNeeded())
+    }
+
     @MainActor func testPlaybackStatusEndsWhenLocalBuffersFinishOrArePaused() async throws {
         var playing = false
         let audio = await VoiceAudio { playing = $0 }

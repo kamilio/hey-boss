@@ -407,6 +407,11 @@ final class ConversationStore {
                 acknowledged.subtract(delivered)
                 persist()
             }
+            if let current = snapshot, let stamp = current.voiceStamp, let incoming = next.voiceStamp, incoming < stamp,
+               requestedSession != nil, current.chat == next.chat {
+                next.voice = current.voice
+                next.voiceStamp = stamp
+            }
             snapshot = next
             renderedBefore = before
             connectionNotice = ""
@@ -749,6 +754,7 @@ final class ConversationStore {
                 guard ready["duplex"] as? Bool == true, ready["inputAcknowledged"] as? Bool == true else { throw ConversationError("Update Hey Boss on your Mac to start voice.") }
                 let inputBytes = min(32768, max(4, ready["inputBytes"] as? Int ?? 16384)) / 4 * 4
                 try Task.checkCancellation()
+                snapshot?.voiceStamp = nil
                 snapshot?.voice = Snapshot.Voice(phase: "listening", message: "Listening", interrupt: false, listeningPaused: false)
                 snapshot?.paused = false; snapshot?.canPause = false; snapshot?.interruptLabel = nil
                 var serverMuted = false
@@ -785,6 +791,7 @@ final class ConversationStore {
     }
     private func pump(_ engine: VoiceAudio, id: String, chat: String, inputBytes: Int) async {
         var retryMilliseconds = 250
+        var finishedQuiet = false
         while !Task.isCancelled && sessionID == id && audio === engine {
             do {
                 let nextExchange = ContinuousClock.now.advanced(by: .milliseconds(65))
@@ -810,8 +817,21 @@ final class ConversationStore {
                 // without waiting for the next 450 ms poll or blocking audio.
                 if let delta = response["voiceState"] as? [String: Any],
                    let voice = delta["voice"] as? [String: Any],
-                   let phase = voice["phase"] as? String, phase != snapshot?.voice.phase,
-                   let stamp = delta["voiceStamp"] as? Int, stamp > (snapshot?.voiceStamp ?? -1) {
+                   let stamp = delta["voiceStamp"] as? Int, stamp > (snapshot?.voiceStamp ?? -1),
+                   let state = try? JSONDecoder().decode(Snapshot.Voice.self, from: JSONSerialization.data(withJSONObject: voice)) {
+                    let changed = state.phase != snapshot?.voice.phase
+                    snapshot?.voice = state
+                    snapshot?.voiceStamp = stamp
+                    if changed { Task { await self.refresh() } }
+                }
+                if snapshot?.voice.phase != "recording" || microphoneMuted {
+                    finishedQuiet = false
+                } else if !finishedQuiet, acknowledged == input, response["voiceState"] == nil,
+                          engine.microphone.acknowledgedQuiet {
+                    // Keep the call open. Only finish the current utterance.
+                    _ = try await call("finish", ["chat": chat, "session": id])
+                    guard !Task.isCancelled, sessionID == id, audio === engine else { return }
+                    finishedQuiet = true
                     Task { await self.refresh() }
                 }
                 let recovered = try await engine.recoverIfNeeded()

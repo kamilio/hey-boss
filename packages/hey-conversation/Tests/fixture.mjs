@@ -40,7 +40,7 @@ let deferIdleState=false, verifyDelay=false;
 const verifyingReplies=[];
 let deferActions=false, deferLifecycle=false, holdSend=false;
 let replyControls=false, decoding=false, silentPlayback=false, rejectMute=false, legacyMuteAck=false;
-let recordingWhileThinking=false;
+let recordingWhileThinking=false, finishes=0;
 let approval=null;
 const approvalDecisions=[];
 const attachmentData=readFileSync(resolve(root,'Tests/attachment.md'));
@@ -111,7 +111,7 @@ async function handler(req,res) {
     if('holdSend'in input)holdSend=input.holdSend;
     if(input.reset){replyControls=false;decoding=false;silentPlayback=false;pendingStart=false;lostStart=false;startRequests.length=0;}
     if('decoding'in input){decoding=input.decoding;revision++;}
-    if(input.reset)recordingWhileThinking=false;
+    if(input.reset){recordingWhileThinking=false;finishes=0;}
     if('recordingWhileThinking'in input){recordingWhileThinking=input.recordingWhileThinking;revision++;}
     if('silentPlayback'in input){silentPlayback=input.silentPlayback;played=0;outputSent=0;}
     if(input.reset){rejectMute=false;legacyMuteAck=false;}
@@ -184,7 +184,7 @@ async function handler(req,res) {
     if(input.appendStreamingTableSelection){chats.get(selected).messages[0].text=readFileSync(resolve(root,'Tests/streaming-table-selection.md'),'utf8');revision++;}
     if(input.attachmentContent){chats.get(selected).messages=[{speaker:'You',text:'',files:[attachmentFile]}];revision++;}
     if(input.queuedAttachment){chats.get(selected).messages=[];chats.get(selected).queue=[{id:'88888888-8888-4888-8888-888888888888',text:'',files:[attachmentFile]}];revision++;}
-    return json({firstInput:inputPackets.values().next().value?.toString('base64'),startRequests,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
+    return json({finishes,firstInput:inputPackets.values().next().value?.toString('base64'),startRequests,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if((req.url==='/test-profile' && req.socket.localPort===4787) || req.url==='/enroll') {
@@ -300,6 +300,9 @@ async function handler(req,res) {
     case 'cancel':
       if(!replyControls||p.message!=='fixture-turn')return json({status:'error',error:'Reply has ended.'});
       replyControls=false;paused=false;queuePaused=true;revision++;return reply({chat:chat.id});
+    case 'finish':
+      if(session!==p.session)return reply({stale:true});
+      finishes++;recordingWhileThinking=false;revision++;return reply({chat:chat.id});
     case 'exchange':
       if(session!==p.session)return reply({ended:true});
       playbackRequests.push({request:++exchangeRequests,input:p.input||0,generation:p.generation,played:p.played,received:p.received,window:p.playbackMilliseconds??500});

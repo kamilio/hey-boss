@@ -13,6 +13,20 @@ final class MicrophoneBuffer: @unchecked Sendable {
     private var headphones = false
     private var rms = 0.0
     private var capturedAt = ContinuousClock.now
+    private var quietSamples = 0
+
+    var captureStalled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !muted && capturedAt.duration(to: .now) >= .seconds(1)
+    }
+
+    // Only count quiet PCM already accepted by the Mac. A network delay,
+    // a mute or a stopped input tap must never count as silence.
+    var acknowledgedQuiet: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !muted && pending == nil && overflow == nil &&
+            quietSamples - data.count / 4 >= 60_000 && capturedAt.duration(to: .now) < .milliseconds(250)
+    }
     var level: Double {
         lock.lock(); defer { lock.unlock() }
         return capturedAt.duration(to: .now) < .milliseconds(250) ? rms : 0
@@ -30,6 +44,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
     func setHeadphones(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
+        capturedAt = .now; quietSamples = 0
         headphones = value; playback.removeAll(keepingCapacity: true)
     }
     func bufferPlayback(_ samples: UnsafeBufferPointer<Int16>) {
@@ -55,6 +70,8 @@ final class MicrophoneBuffer: @unchecked Sendable {
         playback.removeFirst(used)
         stereo.withUnsafeBytes { appendLocked(Data($0)) }
         rms = overflow == nil && !samples.isEmpty ? sqrt(sum / Double(samples.count)) : 0
+        // 3.75 s below -50 dBFS leaves the model its full 3.5 s thinking pause.
+        quietSamples = rms < 0.00316 ? quietSamples + samples.count : 0
         capturedAt = .now
     }
     func take(maxBytes: Int = 16384) throws -> (Data, Int) {
@@ -86,6 +103,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
     func mute(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
+        if muted != value { quietSamples = 0; capturedAt = .now }
         muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = nil; rms = 0; playback.removeAll(keepingCapacity: true) }
     }
 }
@@ -192,7 +210,8 @@ final class VoiceAudio {
     func recoverIfNeeded() throws -> Bool {
         try Task.checkCancellation()
         guard !stopped, Self.sessionOwner === self else { throw CancellationError() }
-        guard !engine.isRunning else { return false }
+        guard !engine.isRunning || microphone.captureStalled else { return false }
+        engine.stop()
         // Route reconfiguration can stop AVAudioEngine without ending the call.
         // Rebuild the capture converter for its current hardware format.
         epoch += 1; player.stop(); received = played

@@ -20,6 +20,26 @@ final class VoiceLifecycleTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    @MainActor func testQuietFinishesStuckRecordingOnceAndKeepsCallOpen() async throws {
+        _ = try await fixture(["reset": true, "recordingWhileThinking": true])
+        let profile = try await fixtureProfile()
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(profile); store.foreground(false)
+        store.startVoice()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while !store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        await store.refresh()
+        XCTAssertEqual(store.phase, "recording")
+        let mic = try XCTUnwrap(store.microphone)
+        Array(repeating: Int16(0), count: 64_000).withUnsafeBufferPointer { mic.capture($0) }
+        while store.phase == "recording", ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        let status = try await fixture()
+        XCTAssertEqual(status["finishes"] as? Int, 1)
+        XCTAssertTrue(store.voiceOn)
+        XCTAssertEqual(store.phase, "listening")
+        await store.stopVoice(); await store.disconnect()
+    }
+
     @MainActor func testRejectedMuteCannotReopenCaptureThroughAcknowledgementOrPoll() async throws {
         for legacy in [false, true] {
             _ = try await fixture(["reset": true, "legacyMuteAck": legacy])
