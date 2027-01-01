@@ -390,9 +390,9 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 [[package]]
 name = "config-mutations-rust"
 version = "0.1.0"
-source = "git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81#269562eecbfd60d996ec61b82ec17efcbdfd2b81"
+source = "git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f#c549ac17982e05e4c13755ded7fd657e1e47f18f"
 dependencies = [
- "mcp-protocol-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
+ "mcp-protocol-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
 ]
 
 [[package]]
@@ -419,7 +419,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 name = "conversation-diagrams"
 version = "0.1.0"
 dependencies = [
- "diagram-renderer-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
+ "diagram-renderer-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
  "serde",
  "serde_json",
 ]
@@ -659,12 +659,12 @@ dependencies = [
 [[package]]
 name = "diagram-renderer-rust"
 version = "0.1.0"
-source = "git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81#269562eecbfd60d996ec61b82ec17efcbdfd2b81"
+source = "git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f#c549ac17982e05e4c13755ded7fd657e1e47f18f"
 dependencies = [
- "config-mutations-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
- "document-ast-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
- "mcp-protocol-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
- "terminal-png-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
+ "config-mutations-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
+ "document-ast-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
+ "mcp-protocol-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
+ "terminal-png-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
 ]
 
 [[package]]
@@ -727,10 +727,10 @@ dependencies = [
 [[package]]
 name = "document-ast-rust"
 version = "0.1.0"
-source = "git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81#269562eecbfd60d996ec61b82ec17efcbdfd2b81"
+source = "git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f#c549ac17982e05e4c13755ded7fd657e1e47f18f"
 dependencies = [
- "mcp-protocol-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
- "safe-bash-byte-codec-engine 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
+ "mcp-protocol-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
+ "safe-bash-byte-codec-engine 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
 ]
 
 [[package]]
@@ -1743,7 +1743,7 @@ dependencies = [
 [[package]]
 name = "mcp-protocol-rust"
 version = "0.1.0"
-source = "git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81#269562eecbfd60d996ec61b82ec17efcbdfd2b81"
+source = "git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f#c549ac17982e05e4c13755ded7fd657e1e47f18f"
 
 [[package]]
 name = "mcp-protocol-rust"
@@ -2569,7 +2569,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "safe-bash-byte-codec-engine"
 version = "0.1.0"
-source = "git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81#269562eecbfd60d996ec61b82ec17efcbdfd2b81"
+source = "git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f#c549ac17982e05e4c13755ded7fd657e1e47f18f"
 dependencies = [
  "zlib-rs",
 ]
@@ -2585,7 +2585,7 @@ dependencies = [
 [[package]]
 name = "safe-bash-checksum-engine"
 version = "0.1.0"
-source = "git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81#269562eecbfd60d996ec61b82ec17efcbdfd2b81"
+source = "git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f#c549ac17982e05e4c13755ded7fd657e1e47f18f"
 dependencies = [
  "ghash",
 ]
@@ -3215,11 +3215,11 @@ dependencies = [
 [[package]]
 name = "terminal-png-rust"
 version = "0.1.0"
-source = "git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81#269562eecbfd60d996ec61b82ec17efcbdfd2b81"
+source = "git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f#c549ac17982e05e4c13755ded7fd657e1e47f18f"
 dependencies = [
- "mcp-protocol-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
- "safe-bash-byte-codec-engine 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
- "safe-bash-checksum-engine 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=269562eecbfd60d996ec61b82ec17efcbdfd2b81)",
+ "mcp-protocol-rust 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
+ "safe-bash-byte-codec-engine 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
+ "safe-bash-checksum-engine 0.1.0 (git+https://github.com/poe-platform/poe-code?rev=c549ac17982e05e4c13755ded7fd657e1e47f18f)",
  "zlib-rs",
 ]
 

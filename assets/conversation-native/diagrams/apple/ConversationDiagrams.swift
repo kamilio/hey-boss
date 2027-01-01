@@ -14,7 +14,7 @@ public enum ConversationDiagrams {
         public static let classic = DrawingStyle()
         public static let sketch = DrawingStyle(
             fontFamily: "Gallery Ink, Chalkboard SE, Bradley Hand, Segoe Print, Comic Sans MS, cursive",
-            ink: "#20232b", fill: "#e2edff", paper: "#fffdf7",
+            ink: "#20232b", fill: "#e2edff", paper: "#ffffff",
             strokeWidth: 2, roughness: 1.2, seed: 7
         )
 

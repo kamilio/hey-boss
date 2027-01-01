@@ -17,7 +17,7 @@
 #presentationStage.has-slides { overflow: hidden; background: #e9e8e4; color-scheme: light }
 #presentationSlides { height: 100%; min-height: 0; display: flex; flex-direction: column; color: var(--slide-ink, #172239) }
 #presentationSlides .slide-viewport { flex: 1; min-height: 0; position: relative; overflow: hidden }
-#presentationSlides .slide-canvas { position: absolute; width: 960px; height: 540px; left: 50%; top: 50%; transform-origin: center; background: var(--slide-paper, #faf9f5); box-shadow: 0 4px 24px #17223912 }
+#presentationSlides .slide-canvas { position: absolute; width: 960px; height: 540px; left: 50%; top: 50%; transform-origin: center; background: var(--slide-paper, #ffffff); box-shadow: 0 4px 24px #17223912 }
 #presentationSlides .slide-page { box-sizing: border-box; position: absolute; inset: 0; overflow: hidden; font: 26px/1.4 var(--slide-font, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); overflow-wrap: anywhere }
 #presentationSlides .slide-content { position: absolute; left: 6.667%; right: 6.667%; top: 50%; transform-origin: center }
 #presentationSlides .slide-page[hidden] { display: none }
@@ -55,7 +55,7 @@
 .conversation-media .media-cue { position: absolute; pointer-events: none; border-radius: 5px }
 .conversation-media .media-highlight { outline: 2px solid #9b94eb; outline-offset: 3px; background: #9b94eb1a }
 .conversation-media .media-point::before { content: ""; position: absolute; left: -8px; top: 50%; transform: translate(-50%, -50%); width: 12px; height: 12px; border-radius: 50%; background: #4f46ce; box-shadow: 0 0 0 5px #4f46ce1a }
-#presentationSlides .slide-navigation { flex: none; min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 18px; border-top: 1px solid #e5e3de; background: var(--slide-paper, #faf9f5); font: 12px/1.2 var(--slide-font, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); color: var(--slide-ink, #6a7080); font-variant-numeric: tabular-nums }
+#presentationSlides .slide-navigation { flex: none; min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 18px; border-top: 1px solid #e5e3de; background: var(--slide-paper, #ffffff); font: 12px/1.2 var(--slide-font, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); color: var(--slide-ink, #6a7080); font-variant-numeric: tabular-nums }
 #presentationSlides .slide-navigation button { padding: 0; width: 48px; height: 44px; min-height: 44px; border: 0; border-radius: 8px; color: var(--slide-ink, #4f46ce); font: 26px/1 system-ui; cursor: pointer }
 #presentationSlides .slide-navigation button:disabled { opacity: .25; cursor: default }
 #presentationSlides .slide-navigation button:focus-visible { outline: 2px solid #4f46ce; outline-offset: -4px }

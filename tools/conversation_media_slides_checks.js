@@ -56,7 +56,7 @@ const server=http.createServer((req,res)=>{
         const classic=await slideAppearance();
         const headingTypography=()=>page.locator('.slide-content h1').evaluate(element=>{const style=getComputedStyle(element);return {lineHeight:style.lineHeight,spacing:style.letterSpacing};});
         const classicHeading=await headingTypography();
-        assert.equal(classic.ink,'rgb(23, 34, 57)');assert.equal(classic.paper,'rgb(250, 249, 245)');
+        assert.equal(classic.ink,'rgb(23, 34, 57)');assert.equal(classic.paper,'rgb(255, 255, 255)');
         assert.equal(classic.fill,'rgb(238, 237, 243)');assert.equal(classic.quote,'rgb(78, 88, 112)');
         assert.equal(classic.border,'3px');assert.equal(classic.accent,'rgb(79, 70, 206)');
         await page.evaluate(slides=>media.show({kind:'Slides',id:'custom-style'},{slides}),encode({...styled,drawingStyle}));

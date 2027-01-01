@@ -11040,7 +11040,7 @@ final class ConversationSlideView: NSView {
         NSGraphicsContext.restoreGraphicsState()
     }
     private func drawSlide(_ circuits: [String: NSImage] = [:]) {
-        (DrawingStyle.color(drawingStyle?.paper) ?? NSColor(srgbRed: 250 / 255, green: 249 / 255, blue: 245 / 255, alpha: 1)).setFill(); NSRect(origin:.zero, size:pageSize).fill()
+        (DrawingStyle.color(drawingStyle?.paper) ?? NSColor.white).setFill(); NSRect(origin:.zero, size:pageSize).fill()
         if slides.indices.contains(current), slides[current].blocks.first?.kind == "heading" {
             accent.setFill(); NSBezierPath(roundedRect: NSRect(x: contentOrigin.x, y: contentOrigin.y - 22, width: 42, height: 4), xRadius: 2, yRadius: 2).fill()
         }

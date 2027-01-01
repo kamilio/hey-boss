@@ -208,7 +208,7 @@ private struct ConversationSlides: View {
                     .frame(width: width).fixedSize(horizontal: false, vertical: true).frame(minHeight: height)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
                     .foregroundStyle(drawingStyle.inkColor ?? Color(red: 23 / 255, green: 34 / 255, blue: 57 / 255))
-                    .background(drawingStyle.paperColor ?? Color(red: 250 / 255, green: 249 / 255, blue: 245 / 255))
+                    .background(drawingStyle.paperColor ?? Color.white)
                     .environment(\.colorScheme, .light)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .scaleEffect(scale).frame(width: geometry.size.width, height: geometry.size.height)
