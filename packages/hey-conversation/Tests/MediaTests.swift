@@ -1,7 +1,68 @@
 import XCTest
+import SwiftUI
 @testable import HeyConversation
 
 final class MediaTests: XCTestCase {
+    func testDrawingStyleKeepsLegacyVisualsAndSlideDefaults() throws {
+        let visual = try JSONDecoder().decode(ConversationVisual.self, from: Data(##"{"id":"old","at":0,"title":"Legacy","kind":"Falstad"}"##.utf8))
+        XCTAssertNil(visual.drawingStyle)
+        XCTAssertNil(visual.webValue["drawingStyle"])
+        let deck = try JSONDecoder().decode(ConversationSlideDeck.self, from: Data(##"{"markdown":"# Legacy"}"##.utf8))
+        XCTAssertNil(deck.drawingStyle)
+        let style = ConversationDrawingStyle()
+        XCTAssertTrue(style.webValue.isEmpty)
+        XCTAssertNil(style.inkColor)
+        XCTAssertNil(style.paperColor)
+        XCTAssertNil(style.fillColor)
+        XCTAssertEqual(style.font(size: 26), .system(size: 26, weight: .regular))
+        XCTAssertEqual(style.font(size: 44, weight: .bold), .system(size: 44, weight: .bold))
+    }
+
+    func testDrawingStyleReachesWebAndSlideBundleWithoutChangingAssets() throws {
+        let style: [String: Any] = ["fontFamily": "Chalkboard SE, cursive", "ink": "#203c58", "fill": "#edf5ff", "paper": "#faf9f5", "strokeWidth": 2.5, "roughness": 1.2, "seed": 42]
+        let visual = try JSONDecoder().decode(ConversationVisual.self, from: JSONSerialization.data(withJSONObject: ["id": "circuit", "at": 0, "title": "Circuit", "kind": "Falstad", "drawingStyle": style]))
+        let forwarded = try XCTUnwrap(visual.webValue["drawingStyle"] as? [String: Any])
+        XCTAssertEqual(forwarded as NSDictionary, style as NSDictionary)
+        let assets = ["authored.svg": "data:image/svg+xml;base64,PHN2Zy8+", "circuit.txt": "data:application/x-falstad;base64,JCAx"]
+        let deck = try JSONDecoder().decode(ConversationSlideDeck.self, from: JSONSerialization.data(withJSONObject: ["markdown": "# Styled\n\n![Circuit](circuit.txt)", "assets": assets, "drawingStyle": style]))
+        XCTAssertEqual(deck.drawingStyle, visual.drawingStyle)
+        XCTAssertEqual(deck.assets, assets)
+        let embedded = ConversationVisual(id: "circuit.txt", at: 0, title: "Circuit", kind: "Falstad", drawingStyle: deck.drawingStyle)
+        XCTAssertEqual(embedded.webValue["drawingStyle"] as? NSDictionary, forwarded as NSDictionary)
+    }
+
+    func testDrawingStyleDropsUnsafeAndMalformedFields() throws {
+        let style = try JSONDecoder().decode(ConversationDrawingStyle.self, from: Data(##"{"fontFamily":"serif; background:url(https://bad)","ink":"url(https://bad)","fill":"#fff","paper":23,"strokeWidth":-1,"roughness":"bad","seed":{}}"##.utf8))
+        XCTAssertTrue(style.webValue.isEmpty)
+        let partial = try JSONDecoder().decode(ConversationDrawingStyle.self, from: Data(##"{"fontFamily":"Arial, sans-serif","ink":"#12aBcD","paper":"red","roughness":0,"seed":0}"##.utf8))
+        XCTAssertEqual(partial.fontFamily, "Arial, sans-serif")
+        XCTAssertEqual(partial.ink, "#12aBcD")
+        XCTAssertNil(partial.paper)
+        XCTAssertEqual(partial.roughness, 0)
+        XCTAssertEqual(partial.seed, 0)
+        XCTAssertEqual(partial.inkColor, Color(red: 18 / 255, green: 171 / 255, blue: 205 / 255))
+        let scalar = try JSONDecoder().decode(ConversationVisual.self, from: Data(##"{"id":"bad","at":0,"title":"Safe","kind":"Falstad","drawingStyle":false}"##.utf8))
+        XCTAssertTrue(scalar.drawingStyle?.webValue.isEmpty == true)
+    }
+
+    func testDrawingStyleFontFallbacksAndNumericBounds() throws {
+        let style = try JSONDecoder().decode(ConversationDrawingStyle.self, from: Data(##"{"fontFamily":"MissingFont, serif","strokeWidth":1e100,"roughness":-3,"seed":1e100}"##.utf8))
+        XCTAssertEqual(style.font(size: 36, weight: .bold), .system(size: 36, weight: .bold, design: .serif))
+        XCTAssertNil(style.strokeWidth)
+        XCTAssertNil(style.roughness)
+        XCTAssertNil(style.seed)
+        let maximum = try JSONDecoder().decode(ConversationDrawingStyle.self, from: Data(##"{"strokeWidth":100,"roughness":10,"seed":4294967295}"##.utf8))
+        XCTAssertEqual(maximum.strokeWidth, 100)
+        XCTAssertEqual(maximum.roughness, 10)
+        XCTAssertEqual(maximum.seed, Double(UInt32.max))
+        let unknown = try JSONDecoder().decode(ConversationDrawingStyle.self, from: Data(##"{"fontFamily":"MissingFont"}"##.utf8))
+        XCTAssertEqual(unknown.font(size: 26), .system(size: 26, weight: .regular))
+        for font in ["Arial\n", "Arial\"", "Arial\\", "Arial</style>", String(repeating: "A", count: 257)] {
+            let rejected = try JSONDecoder().decode(ConversationDrawingStyle.self, from: JSONSerialization.data(withJSONObject: ["fontFamily": font]))
+            XCTAssertNil(rejected.fontFamily)
+        }
+    }
+
     private func fixture(_ fields: [String: Any]) async throws {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
         request.httpMethod = "POST"; request.httpBody = try JSONSerialization.data(withJSONObject: fields)

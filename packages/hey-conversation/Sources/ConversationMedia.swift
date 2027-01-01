@@ -6,6 +6,74 @@ struct ConversationVisual: Decodable, Identifiable, Equatable {
     var at: Int
     var title: String
     var kind: String
+    var drawingStyle: ConversationDrawingStyle?
+
+    var webValue: [String: Any] {
+        var value: [String: Any] = ["id": id, "title": title, "kind": kind]
+        if let drawingStyle { value["drawingStyle"] = drawingStyle.webValue }
+        return value
+    }
+}
+
+struct ConversationDrawingStyle: Decodable, Equatable {
+    var fontFamily: String?
+    var ink: String?
+    var fill: String?
+    var paper: String?
+    var strokeWidth: Double?
+    var roughness: Double?
+    var seed: Double?
+
+    init() {}
+    enum CodingKeys: String, CodingKey { case fontFamily, ink, fill, paper, strokeWidth, roughness, seed }
+    init(from decoder: Decoder) throws {
+        guard let values = try? decoder.container(keyedBy: CodingKeys.self) else { return }
+        func string(_ key: CodingKeys, pattern: String) -> String? {
+            guard let value = try? values.decode(String.self, forKey: key), value.utf8.count <= 256,
+                  value.range(of: pattern, options: .regularExpression) != nil else { return nil }
+            return value
+        }
+        func number(_ key: CodingKeys, range: ClosedRange<Double>) -> Double? {
+            guard let value = try? values.decode(Double.self, forKey: key), value.isFinite, range.contains(value) else { return nil }
+            return value
+        }
+        fontFamily = string(.fontFamily, pattern: #"\A[A-Za-z][A-Za-z0-9 -]*(?:, *[A-Za-z][A-Za-z0-9 -]*)*\z"#)
+        ink = string(.ink, pattern: #"\A#[0-9a-fA-F]{6}\z"#)
+        fill = string(.fill, pattern: #"\A#[0-9a-fA-F]{6}\z"#)
+        paper = string(.paper, pattern: #"\A#[0-9a-fA-F]{6}\z"#)
+        strokeWidth = number(.strokeWidth, range: 0...100)
+        roughness = number(.roughness, range: 0...10)
+        seed = number(.seed, range: 0...Double(UInt32.max))
+    }
+
+    var webValue: [String: Any] {
+        let values: [String: Any?] = ["fontFamily": fontFamily, "ink": ink, "fill": fill, "paper": paper,
+                                    "strokeWidth": strokeWidth, "roughness": roughness, "seed": seed]
+        return values.compactMapValues { $0 }
+    }
+    var inkColor: Color? { Self.color(ink) }
+    var fillColor: Color? { Self.color(fill) }
+    var paperColor: Color? { Self.color(paper) }
+    private static func color(_ value: String?) -> Color? {
+        guard let value, let rgb = UInt32(value.dropFirst(), radix: 16) else { return nil }
+        return Color(red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+    }
+    func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        for family in fontFamily?.components(separatedBy: ",") ?? [] {
+            let name = family.trimmingCharacters(in: .whitespaces)
+            switch name.lowercased() {
+            case "system-ui", "sans-serif": return .system(size: size, weight: weight)
+            case "serif": return .system(size: size, weight: weight, design: .serif)
+            case "monospace": return .system(size: size, weight: weight, design: .monospaced)
+            case "cursive": return .custom("Chalkboard SE", fixedSize: size).weight(weight)
+            default:
+                if UIFont(name: name, size: size) != nil || !UIFont.fontNames(forFamilyName: name).isEmpty {
+                    return .custom(name, fixedSize: size).weight(weight)
+                }
+            }
+        }
+        return .system(size: size, weight: weight)
+    }
 }
 
 struct ConversationSlideState: Decodable, Equatable {
@@ -99,6 +167,7 @@ private struct ConversationSlides: View {
         VStack(spacing: 8) {
             Text(visual.title).font(.headline).lineLimit(1)
             if let deck, !deck.slides.isEmpty {
+                let drawingStyle = deck.drawingStyle ?? visual.drawingStyle ?? ConversationDrawingStyle()
                 GeometryReader { geometry in
                     let width = deck.portraitSlides.contains(index - 1) ? 540 : min(960, max(540, geometry.size.width / max(1, geometry.size.height) * 960))
                     let height = max(540, geometry.size.height * width / max(1, geometry.size.width))
@@ -106,7 +175,7 @@ private struct ConversationSlides: View {
                     VStack(alignment: .leading, spacing: 22) {
                         ForEach(Array(deck.slides[index - 1].enumerated()), id: \.offset) { offset, block in
                             let ref = "s\(index)-e\(offset + 1)"
-                            ConversationSlideBlock(block: block, assets: deck.assets, cue: cue, ref: ref, cover: deck.slides[index - 1].count == 1,
+                            ConversationSlideBlock(block: block, assets: deck.assets, drawingStyle: drawingStyle, cue: cue, ref: ref, cover: deck.slides[index - 1].count == 1,
                                                    mediaHeight: max(230, height * (deck.slides[index - 1].count <= 2 ? 0.7 : 0.5)))
                                 .padding(4)
                                 .background(cue?.highlight == ref && cue?.highlightBox == nil ? Color(red: 238 / 255, green: 236 / 255, blue: 255 / 255) : .clear, in: RoundedRectangle(cornerRadius: 5))
@@ -126,8 +195,8 @@ private struct ConversationSlides: View {
                     .padding(.horizontal, width <= 540 ? 40 : 64).padding(.vertical, 48)
                     .frame(width: width).fixedSize(horizontal: false, vertical: true).frame(minHeight: height)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-                    .foregroundStyle(Color(red: 23 / 255, green: 34 / 255, blue: 57 / 255))
-                    .background(Color(red: 250 / 255, green: 249 / 255, blue: 245 / 255))
+                    .foregroundStyle(drawingStyle.inkColor ?? Color(red: 23 / 255, green: 34 / 255, blue: 57 / 255))
+                    .background(drawingStyle.paperColor ?? Color(red: 250 / 255, green: 249 / 255, blue: 245 / 255))
                     .environment(\.colorScheme, .light)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .scaleEffect(scale).frame(width: geometry.size.width, height: geometry.size.height)
@@ -173,6 +242,7 @@ private struct ConversationSlides: View {
 private struct ConversationSlideBlock: View {
     let block: ConversationSlideDeck.Block
     let assets: [String: String]
+    let drawingStyle: ConversationDrawingStyle
     let cue: ConversationSlideState?
     let ref: String
     let cover: Bool
@@ -181,20 +251,20 @@ private struct ConversationSlideBlock: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if block.heading > 0 { Capsule().fill(Color.indigo).frame(width: 52, height: 4).padding(.bottom, 12) }
+            if block.heading > 0 { Capsule().fill(drawingStyle.inkColor ?? Color.indigo).frame(width: 52, height: drawingStyle.strokeWidth ?? 4).padding(.bottom, 12) }
             if let rows = block.table {
                 Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 12) {
                     ForEach(rows.indices, id: \.self) { row in
                         GridRow {
                             ForEach(rows[row].indices, id: \.self) { column in
                                 Text((try? AttributedString(markdown: rows[row][column])) ?? AttributedString(rows[row][column]))
-                                    .font(.system(size: 22, weight: row == 0 ? .semibold : .regular))
+                                    .font(drawingStyle.font(size: 22, weight: row == 0 ? .semibold : .regular))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
-                        if row == 0 { Rectangle().fill(Color.indigo.opacity(0.25)).frame(height: 1) }
+                        if row == 0 { Rectangle().fill((drawingStyle.inkColor ?? Color.indigo).opacity(0.25)).frame(height: drawingStyle.strokeWidth ?? 1) }
                     }
-                }.padding(20).background(Color.indigo.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
+                }.padding(20).background(drawingStyle.fillColor ?? Color.indigo.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
             } else {
             ForEach(Array(block.parts.enumerated()), id: \.offset) { _, part in
                 if let path = part.image, let url = assets[path] ?? assets[path.removingPercentEncoding ?? path] ?? (path.hasPrefix("data:") ? path : nil),
@@ -202,7 +272,7 @@ private struct ConversationSlideBlock: View {
                    let data = url[..<comma].contains(";base64") ? Data(base64Encoded: String(url[url.index(after: comma)...])) : String(url[url.index(after: comma)...]).removingPercentEncoding?.data(using: .utf8) {
                     if url.hasPrefix("data:image/svg+xml") || url.hasPrefix("data:application/x-falstad") {
                         let circuit = url.hasPrefix("data:application/x-falstad")
-                        ConversationMediaWeb(visual: ConversationVisual(id: path, at: 0, title: part.text, kind: circuit ? "Falstad" : "SVG"),
+                        ConversationMediaWeb(visual: ConversationVisual(id: path, at: 0, title: part.text, kind: circuit ? "Falstad" : "SVG", drawingStyle: circuit && !drawingStyle.webValue.isEmpty ? drawingStyle : nil),
                                              payload: circuit ? ["falstad": String(decoding: data, as: UTF8.self)] : ["svg": data.base64EncodedString()],
                                              cue: cue, ref: ref, active: scenePhase == .active, retry: {})
                             .frame(height: mediaHeight)
@@ -236,10 +306,10 @@ private struct ConversationSlideBlock: View {
                     Label(part.text.isEmpty ? "Image unavailable" : part.text, systemImage: "photo")
                 } else if block.code {
                     Text(verbatim: part.text).font(.system(size: 22, design: .monospaced)).padding(20).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.indigo.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                        .background(drawingStyle.fillColor ?? Color.indigo.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
                 } else {
                     Text((try? AttributedString(markdown: part.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(part.text))
-                        .font(.system(size: cover && block.heading > 0 ? 64 : block.heading == 1 ? 44 : block.heading == 2 ? 36 : block.heading > 0 ? 30 : 26,
+                        .font(drawingStyle.font(size: cover && block.heading > 0 ? 64 : block.heading == 1 ? 44 : block.heading == 2 ? 36 : block.heading > 0 ? 30 : 26,
                                       weight: block.heading > 0 ? .bold : .regular))
                         .lineSpacing(block.heading > 0 ? 4 : 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -280,12 +350,14 @@ struct ConversationSlideDeck: Decodable {
     let slides: [[Block]]
     let assets: [String: String]
     let portraitSlides: Set<Int>
-    enum CodingKeys: String, CodingKey { case markdown, assets }
+    let drawingStyle: ConversationDrawingStyle?
+    enum CodingKeys: String, CodingKey { case markdown, assets, drawingStyle }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let assets = try values.decodeIfPresent([String: String].self, forKey: .assets) ?? [:]
         let slides = Self.parse(try values.decode(String.self, forKey: .markdown))
         self.assets = assets; self.slides = slides
+        drawingStyle = try? values.decode(ConversationDrawingStyle.self, forKey: .drawingStyle)
         portraitSlides = Set(slides.indices.filter { index in
             let paths = slides[index].flatMap(\.parts).compactMap(\.image)
             guard paths.count == 1, let path = paths.first,
@@ -370,7 +442,7 @@ private struct ConversationMediaWeb: UIViewRepresentable {
             if changedMedia {
                 renderedVisual = parent.visual; renderedPayload = parent.payload
                 web.callAsyncJavaScript("window.media.show(visual, data)", arguments: [
-                    "visual": ["id": parent.visual.id, "title": parent.visual.title, "kind": parent.visual.kind],
+                    "visual": parent.visual.webValue,
                     "data": parent.payload as Any? ?? NSNull()
                 ], in: nil, in: .page, completionHandler: nil)
             }
