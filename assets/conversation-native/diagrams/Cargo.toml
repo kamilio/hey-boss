@@ -10,7 +10,7 @@ publish = false
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-diagram-renderer-rust = { git = "https://github.com/poe-platform/poe-code", rev = "9518bb3941cb3803bff6429f5656fc8ef70a78ed" }
+diagram-renderer-rust = { git = "https://github.com/poe-platform/poe-code", rev = "c0b84a94199285a697a18bae22b4ccfa8a9e5f49" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

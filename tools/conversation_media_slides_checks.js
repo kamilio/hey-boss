@@ -135,6 +135,12 @@ const server=http.createServer((req,res)=>{
           context.font='40px "Gallery Ink", monospace';const ink=context.measureText('Handwritten gallery').width;
           context.font='40px monospace';return ink!==context.measureText('Handwritten gallery').width;
         }),true,'Gallery Ink must provide the rendered glyphs');
+        assert.equal(await page.evaluate(()=>{
+          const context=document.createElement('canvas').getContext('2d');
+          context.font='100px "Gallery Ink", monospace';
+          return [['Ř','R'],['R\u030c','R'],['ế','e'],['Ů','U'],['Ş','S']].every(([accent,base])=>
+            Math.abs(context.measureText(accent).width-context.measureText(base).width)<0.1);
+        }),true,'Accented letters must keep the handwritten base advances');
         assert.ok(await page.locator('blockquote strong').evaluate(el=>parseFloat(getComputedStyle(el).webkitTextStrokeWidth)>0));
         if(process.env.SLIDES_SCREENSHOT) {
           await page.screenshot({path:process.env.SLIDES_SCREENSHOT+'-'+name+'-gallery.png'});
