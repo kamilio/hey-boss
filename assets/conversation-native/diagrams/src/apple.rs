@@ -140,7 +140,7 @@ mod tests {
         for (kind, source) in [(1, "flowchart LR; A --> B"), (2, "digraph { A -> B }")] {
             let sketch = render(kind, source.as_bytes(), b"\"sketch\"");
             assert!(sketch.0, "{}", sketch.1);
-            assert!(sketch.1.contains("Chalkboard SE"));
+            assert!(sketch.1.contains("Gallery Ink") && sketch.1.contains("@font-face"));
             assert_eq!(sketch, render(kind, source.as_bytes(), b"\"sketch\""));
             let custom = render(
                 kind,

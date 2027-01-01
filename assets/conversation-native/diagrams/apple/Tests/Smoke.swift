@@ -58,7 +58,7 @@ struct Smoke {
         let repeated = try render(.sketch)
         precondition(sketch == repeated, "Sketch seed must be deterministic")
         let sketchText = String(decoding: sketch, as: UTF8.self)
-        precondition(sketchText.contains("Chalkboard SE"))
+        precondition(sketchText.contains("Gallery Ink") && sketchText.contains("@font-face"))
         precondition(sketchText.contains("#20232b"))
         precondition(XMLParser(data: sketch).parse())
         let custom = try render(.init(fontFamily: "Custom & <Font>", ink: "#123456", strokeWidth: 3, seed: 19))

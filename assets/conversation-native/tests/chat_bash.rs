@@ -160,7 +160,7 @@ async fn media_reads_live_edits_bundles_diagrams_and_returns_persisted_images() 
         .as_str()
         .unwrap();
     let svg = STANDARD.decode(inline.strip_prefix("data:image/svg+xml;base64,").unwrap())?;
-    assert!(std::str::from_utf8(&svg)?.contains("Chalkboard SE"));
+    assert!(std::str::from_utf8(&svg)?.contains("Gallery Ink"));
     assert!(String::from_utf8(svg)?.contains(r#"class="mmdc-node" data-id="A""#));
     assert!(
         assets["graph.dot"]
@@ -299,8 +299,8 @@ show flow.mmd
     assert_eq!(svg(0), svg(3));
     assert_eq!(svg(0), svg(4));
     assert!(shows[0].get("drawingStyle").is_none());
-    assert!(svg(1).contains("Chalkboard SE") && svg(1).contains(" Q "));
+    assert!(svg(1).contains("Gallery Ink") && svg(1).contains(" Q "));
     assert!(svg(2).contains("Georgia") && svg(2).contains("#284060"));
-    assert!(!svg(2).contains("Chalkboard SE"));
+    assert!(!svg(2).contains("Gallery Ink"));
     Ok(())
 }
