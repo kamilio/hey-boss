@@ -28,9 +28,9 @@ const checkCueVisible=async(page,name)=>page.waitForFunction(name=>{
 const html='<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/components.css"><link rel="stylesheet" href="/media.css"><style>body{margin:0;padding:12px;height:100dvh;box-sizing:border-box;display:flex}#media{flex:1}</style><section id="media"></section><script src="/media.js"></script><script>window.media=HeyBossMedia.mount(document.getElementById("media"));window.changes=[];window.addEventListener("slidechange",e=>changes.push(e.detail.index));</script>';
 const server=http.createServer((req,res)=>{
   if(req.url==='/'){res.setHeader('Content-Type','text/html');return res.end(html);}
-  const file={'/media.js':'src/conversation_web/media.js','/media.css':'src/conversation_web/media.css','/components.css':'src/issues/web/components.css','/circuits.js':'assets/circuit-preview/circuits.js'}[req.url];
+  const file={'/phone':'src/conversation_web/index.html','/app.js':'src/conversation_web/app.js','/app.css':'src/conversation_web/app.css','/transport.js':'src/conversation_web/transport.js','/media.js':'src/conversation_web/media.js','/media.css':'src/conversation_web/media.css','/components.css':'src/issues/web/components.css','/circuits.js':'assets/circuit-preview/circuits.js'}[req.url];
   if(!file){res.writeHead(404);return res.end();}
-  res.setHeader('Content-Type',file.endsWith('.css')?'text/css':'text/javascript');res.end(fs.readFileSync(path.join(root,file)));
+  res.setHeader('Content-Type',file.endsWith('.css')?'text/css':file.endsWith('.html')?'text/html':'text/javascript');res.end(fs.readFileSync(path.join(root,file)));
 });
 (async()=>{
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -43,6 +43,28 @@ const server=http.createServer((req,res)=>{
         page.on('pageerror',error=>errors.push(error.message));
         await page.route('**/*',route=>{if(!route.request().url().startsWith(origin)){remote.push(route.request().url());return route.abort();}return route.continue();});
         await page.goto(origin);
+        const drawingStyle={fontFamily:'Georgia, serif',ink:'#203c58',fill:'#edf5ff',paper:'#fff9e8',strokeWidth:4,roughness:1.5,seed:42};
+        const styled={markdown:'# Styled slide\n\n> A quotation\n\n`Code`\n\n![Original](diagram.svg)',assets:payload.assets};
+        const slideAppearance=()=>page.evaluate(()=>{
+          const style=selector=>getComputedStyle(document.querySelector(selector));
+          return {font:style('.slide-page').fontFamily,ink:style('#presentationSlides').color,paper:style('.slide-canvas').backgroundColor,
+            fill:style('.slide-content code').backgroundColor,quote:style('blockquote').color,border:style('blockquote').borderLeftWidth,
+            accent:getComputedStyle(document.querySelector('.slide-content h1'),'::before').backgroundColor,
+            image:document.querySelector('.slide-content img').getAttribute('src')};
+        });
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'classic-style'},{slides}),encode(styled));
+        const classic=await slideAppearance();
+        assert.equal(classic.ink,'rgb(23, 34, 57)');assert.equal(classic.paper,'rgb(250, 249, 245)');
+        assert.equal(classic.fill,'rgb(238, 237, 243)');assert.equal(classic.quote,'rgb(78, 88, 112)');
+        assert.equal(classic.border,'3px');assert.equal(classic.accent,'rgb(79, 70, 206)');
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'custom-style'},{slides}),encode({...styled,drawingStyle}));
+        assert.deepEqual(await slideAppearance(),{font:'Georgia, serif',ink:'rgb(32, 60, 88)',paper:'rgb(255, 249, 232)',fill:'rgb(237, 245, 255)',quote:'rgb(32, 60, 88)',border:'4px',accent:'rgb(32, 60, 88)',image:payload.assets['diagram.svg']});
+        for(const invalid of [null,'bad',{fontFamily:'serif; color:red',ink:'url(https://remote.invalid/ink)',paper:'var(--bad)',fill:'red',strokeWidth:-1},{fontFamily:'"Georgia"',ink:'#123',fill:[],paper:{},strokeWidth:'4'}]) {
+          await page.evaluate(slides=>media.show({kind:'Slides',id:'invalid-style'},{slides}),encode({...styled,drawingStyle:invalid}));
+          assert.deepEqual(await slideAppearance(),classic,'Invalid style must retain classic appearance');
+        }
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'reset-style'},{slides}),encode(styled));
+        assert.deepEqual(await slideAppearance(),classic,'Style must not leak to the next deck');
         // An offscreen WKWebView must resolve without animation frames or image loads.
         const snapshot=await page.evaluate(async slides=>{
           const requestAnimationFrame=window.requestAnimationFrame;
@@ -128,6 +150,10 @@ const server=http.createServer((req,res)=>{
           media.cue({point:'capacitor',pointBox:{ref:'s1-e2',component:2}});
         },encode({markdown:'# Circuit\n\n![RC circuit](rc.txt)',assets:{'rc.txt':'data:application/x-falstad;base64,'+Buffer.from(circuit).toString('base64')}}));
         releaseCircuit();await page.evaluate(()=>pendingCircuit);
+        await page.evaluate(()=>{
+          window.circuitStyles=[];const mount=HeyBossCircuits.mount;
+          HeyBossCircuits.mount=(root,source,style)=>{circuitStyles.push(style);return mount(root,source,style);};
+        });
         await page.locator('.slide-circuit svg').waitFor();
         assert.equal(await page.locator('.slide-highlight,.slide-point,.media-cue').count(),0,'Component cues must use circuit marks');
         assert.equal(await page.locator('[data-element="1"] > [data-circuit-mark="highlight"]').count(),1);
@@ -144,6 +170,10 @@ const server=http.createServer((req,res)=>{
         assert.equal(await page.locator('#presentationCircuit [data-element="1"] > [data-circuit-mark="point"]').count(),1);
         await page.locator('#presentationCircuit').getByRole('button',{name:'Pause',exact:true}).click();
         await page.locator('#presentationCircuit').getByRole('button',{name:'Play',exact:true}).waitFor();
+        await page.evaluate(({falstad,drawingStyle})=>media.show({kind:'Falstad',id:'styled-circuit',drawingStyle},{falstad}),{falstad:circuit,drawingStyle});
+        assert.deepEqual(await page.evaluate(()=>circuitStyles.at(-1)),drawingStyle,'Standalone circuit style');
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'styled-embedded-circuit'},{slides}),encode({markdown:'![Circuit](rc)',drawingStyle,assets:{rc:'data:application/x-falstad;base64,'+Buffer.from(circuit).toString('base64')}}));
+        assert.deepEqual(await page.evaluate(()=>circuitStyles.at(-1)),drawingStyle,'Embedded circuit style');
         await page.evaluate(()=>media.clear());assert.equal(await page.evaluate(()=>media.slideCount),0);
         assert.equal(await page.locator('#presentationSlides').count(),0);
         await page.evaluate(async()=>{try{await media.show({kind:'Slides',id:'bad'},{slides:'invalid'});}catch{}});
@@ -232,6 +262,19 @@ const server=http.createServer((req,res)=>{
           return Math.abs(image.top-stage.top-12)<1 && Math.abs(image.width/image.height-320/600)<.001 && image.bottom<=stage.bottom;
         });
         assert.deepEqual(errors,[]);
+        const phone=await browser.newPage({viewport:{width:390,height:844},serviceWorkers:'block'});
+        await phone.route('**/api',async route=>{
+          const request=route.request().postDataJSON(),chat='10000000-0000-4000-8000-000000000000',result={status:'ok'};
+          if(request.action==='list')result.chats=[{id:chat,title:'Styled circuit'}];
+          if(request.action==='state')Object.assign(result,{chat,revision:1,start:0,end:1,canSend:true,voice:{phase:'idle',message:'Ready'},messages:[{speaker:'Hey Boss',text:'Circuit'}],tools:[],visuals:[{id:'phone-circuit',kind:'Falstad',at:0,title:'Circuit',drawingStyle}],slideState:{id:'phone-circuit',index:1,serial:1}});
+          if(request.action==='image')result.falstad=circuit;
+          await route.fulfill({json:result});
+        });
+        await phone.route('**/circuits.js',route=>route.fulfill({contentType:'text/javascript',body:'window.circuitStyles=[];window.HeyBossCircuits={mount(root,source,style){circuitStyles.push(style);return {setActive(){},mark(){},dispose(){}}},mountMarkdown(){}};'}));
+        await phone.goto(origin+'/phone');
+        await phone.waitForFunction(()=>window.circuitStyles?.length===2);
+        assert.deepEqual(await phone.evaluate(()=>circuitStyles),[drawingStyle,drawingStyle],'Phone inline and presentation circuits receive visual metadata');
+        await phone.close();
         console.log(name+': snapshots, references, early cues, image regions, zoom, cue auto-pan, manual pan, hidden/resize, navigation, 4 layouts, SVG security, circuits and cleanup passed');
       } finally {await browser.close();}
     }
