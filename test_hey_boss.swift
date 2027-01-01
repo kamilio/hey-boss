@@ -8923,8 +8923,42 @@ func auditSlideNarration(_ path: String) throws {
     print("PASS narration: silent and cue-only replies, deduplicated final snapshots, opening stream, phone playback timing and interruption")
 }
 
+@MainActor func auditSlideReadability() async throws {
+    let deck = ConversationSlideView(frame: NSRect(x: 0, y: 0, width: 960, height: 584))
+    let dark = ["ink":"#edf2ff", "paper":"#101828", "fill":"#1e293b"]
+    for source in ["Stop writes", "> Roll back now", "```\nrollback\n```"] {
+        _ = try deck.load(JSONSerialization.data(withJSONObject: ["markdown":source, "drawingStyle":dark] as [String:Any]))
+        let before = NSBitmapImageRep(data: try await deck.png())!
+        deck.cue(["highlight":"s1-e1"])
+        let marked = NSBitmapImageRep(data: try await deck.png())!
+        let x = marked.pixelsWide / 2, y = marked.pixelsHigh / 2
+        precondition(before.colorAt(x:x,y:y) == marked.colorAt(x:x,y:y), "Cue changed the dark surface")
+        precondition(before.colorAt(x:112,y:y) != marked.colorAt(x:112,y:y), "Missing outline")
+    }
+    let svg = #"<svg xmlns="http://www.w3.org/2000/svg" width="3000" height="200"><text y="40">Wide</text></svg>"#
+    let assets = ["wide.svg":"data:image/svg+xml;base64," + Data(svg.utf8).base64EncodedString()]
+    _ = try deck.load(JSONSerialization.data(withJSONObject:["markdown":"![Wide](wide.svg)\n\n---\n\nNext", "assets":assets] as [String:Any]))
+    _ = try await deck.png()
+    let zoom = deck.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Zoom diagram" }!
+    zoom.performClick(nil)
+    let detail = deck.subviews.compactMap { $0 as? ConversationMediaView }.first!
+    precondition(detail.picture.frame.width > deck.bounds.width && detail.viewport.hasHorizontalScroller)
+    precondition(detail.viewport.allowsMagnification)
+    detail.viewport.magnification = 2
+    detail.zoom.performClick(nil)
+    precondition(detail.viewport.magnification == 1 && detail.picture.frame.width <= detail.viewport.contentSize.width)
+    detail.zoom.performClick(nil)
+    precondition(detail.picture.frame.width > deck.bounds.width)
+    detail.close.performClick(nil)
+    precondition(detail.superview == nil)
+    zoom.performClick(nil)
+    deck.cue(["index":2])
+    precondition(!deck.subviews.contains { $0 is ConversationMediaView } && zoom.superview == nil)
+}
+
 @available(macOS 26, *)
 @MainActor func auditPresentation(_ path: String) async throws {
+    try await auditSlideReadability()
     let root = URL(fileURLWithPath:path)
     try FileManager.default.createDirectory(at:root, withIntermediateDirectories:true)
     let library = root.appendingPathComponent("current.json")

@@ -10677,6 +10677,7 @@ final class ConversationSlideView: NSView {
         var media: ConversationMediaView?
         var rect: NSRect
         var vectorPending = false
+        var zoom: NSButton?
     }
     private var slides: [Slide] = []
     private var assets: [String: String] = [:]
@@ -10754,6 +10755,7 @@ final class ConversationSlideView: NSView {
         if cue["highlight"] != nil || cue["highlightBox"] != nil { highlighted = cue["highlight"] as? String; highlightBox = cue["highlightBox"] as? [String: Any] }
         if cue["point"] != nil || cue["pointBox"] != nil { pointed = cue["point"] as? String; pointBox = cue["pointBox"] as? [String: Any] }
         for item in items where item.image == nil { item.media?.cue(cue) }
+        detail?.cue(cue)
         needsDisplay = true
     }
 
@@ -10925,11 +10927,13 @@ final class ConversationSlideView: NSView {
 
     private var pageSize = NSSize(width:960, height:540)
     private var portraitImage = false
+    private var detail: ConversationMediaView?
     private var contentWidth: CGFloat { pageSize.width - 128 }
     private func renderSlide() {
         generation += 1
         highlightBox = nil; pointBox = nil
-        for item in items { item.media?.clear(); item.media?.removeFromSuperview() }
+        closeDetail()
+        for item in items { item.zoom?.removeFromSuperview(); item.media?.clear(); item.media?.removeFromSuperview() }
         items = []
         guard slides.indices.contains(current) else { return }
         let token = generation
@@ -10947,6 +10951,11 @@ final class ConversationSlideView: NSView {
                     addSubview(media)
                 } else if let image = NSImage(data: bytes), image.size.width > 0, image.size.height > 0 {
                     item.image = image
+                    let zoom = NSButton(image: NSImage(systemSymbolName: "plus.magnifyingglass", accessibilityDescription: "Zoom diagram")!, target: self, action: #selector(openDetail(_:)))
+                    zoom.toolTip = "Zoom diagram"
+                    zoom.bezelStyle = .accessoryBarAction
+                    item.zoom = zoom
+                    addSubview(zoom)
                     portraitImage = image.size.height > image.size.width && slides[current].blocks.filter { $0.kind == "image" }.count == 1
                     if type.hasPrefix("image/svg+xml") {
                         let media = ConversationMediaView(frame: NSRect(origin: .zero, size: image.size))
@@ -11020,7 +11029,12 @@ final class ConversationSlideView: NSView {
         previous.frame = NSRect(x: max(8, bounds.midX - 150), y: bounds.height - 36, width: 90, height: 28)
         position.frame = NSRect(x: bounds.midX - 45, y: bounds.height - 31, width: 90, height: 20)
         next.frame = NSRect(x: bounds.midX + 60, y: bounds.height - 36, width: 90, height: 28)
+        detail?.frame = bounds
         let stage = canvas, scale = stage.width / pageSize.width
+        for item in items where item.zoom != nil {
+            let rect = contentRect(item.rect)
+            item.zoom?.frame = NSRect(x: min(bounds.width - 30, stage.minX + rect.maxX * scale + 2), y: stage.minY + rect.midY * scale - 13, width: 28, height: 26)
+        }
         for item in items where item.image == nil {
             guard let media = item.media else { continue }
             let rect = contentRect(item.rect)
@@ -11052,11 +11066,11 @@ final class ConversationSlideView: NSView {
             let isHighlighted = item.ref == (highlightBox?["ref"] as? String ?? highlighted)
             let isPointed = item.ref == (pointBox?["ref"] as? String ?? pointed)
             if isHighlighted && highlightBox == nil {
-                NSColor(srgbRed: 238 / 255, green: 236 / 255, blue: 1, alpha: 1).setFill()
                 let shape = NSBezierPath(roundedRect: item.rect.insetBy(dx: -8, dy: -5), xRadius: 8, yRadius: 8)
-                shape.fill(); NSColor(srgbRed: 155 / 255, green: 148 / 255, blue: 235 / 255, alpha: 1).setStroke(); shape.lineWidth = 2; shape.stroke()
-            } else if block.kind == "code" || block.kind == "blockquote" {
-                (DrawingStyle.color(drawingStyle?.fill) ?? NSColor(srgbRed: 0.95, green: 0.96, blue: 0.98, alpha: 1)).setFill()
+                NSColor(srgbRed: 155 / 255, green: 148 / 255, blue: 235 / 255, alpha: 1).setStroke(); shape.lineWidth = 2; shape.stroke()
+            }
+            if block.kind == "code" || block.kind == "blockquote" {
+                (DrawingStyle.color(drawingStyle?.fill) ?? DrawingStyle.color(drawingStyle?.paper) ?? NSColor(srgbRed: 0.95, green: 0.96, blue: 0.98, alpha: 1)).setFill()
                 NSBezierPath(roundedRect: item.rect, xRadius: 8, yRadius: 8).fill()
             }
             if let image = item.image ?? circuits[item.ref] {
@@ -11078,6 +11092,25 @@ final class ConversationSlideView: NSView {
         NSGraphicsContext.restoreGraphicsState()
     }
 
+    @objc private func openDetail(_ sender: NSButton) {
+        guard let index = items.firstIndex(where: { $0.zoom === sender }), let image = items[index].image else { return }
+        let view = ConversationMediaView(frame: bounds)
+        view.cueRef = items[index].ref
+        view.viewport.allowsMagnification = true
+        view.viewport.minMagnification = 1
+        view.close.target = self; view.close.action = #selector(closeDetail)
+        view.close.toolTip = "Back to slide"
+        addSubview(view)
+        detail = view
+        view.display(image, title: slides[current].blocks[index].source, kind: "Diagram", svg: nil)
+        var marks: [String:Any] = [:]
+        marks["highlightBox"] = highlightBox; marks["pointBox"] = pointBox
+        view.cue(marks)
+    }
+    @objc private func closeDetail() {
+        detail?.removeFromSuperview()
+        detail = nil
+    }
     @objc private func goBack() { navigate(current - 1) }
     @objc private func goNext() { navigate(current + 1) }
     private func navigate(_ index: Int) {
@@ -11322,7 +11355,10 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
             """, baseURL: nil)
         isHidden = false; needsLayout = true
     }
-    @objc func toggleFit() { fit.toggle(); updateZoom() }
+    @objc func toggleFit() {
+        if viewport.allowsMagnification { viewport.magnification = 1 }
+        fit.toggle(); updateZoom()
+    }
     private func updateZoom() {
         zoom.title = fit ? "Actual Size" : "Fit"; zoom.toolTip = fit ? "View at actual size" : "Fit entire image"
         needsLayout = true; layoutSubtreeIfNeeded()

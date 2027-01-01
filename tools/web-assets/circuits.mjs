@@ -6,9 +6,10 @@ const style=new CSSStyleSheet();
 style.replaceSync(`
     :host{display:block;min-width:0;color-scheme:light dark}
     *{box-sizing:border-box}section{font:13px system-ui,sans-serif;color:#263449;background:#f6f8fc;border:1px solid #d8e0ec;border-radius:12px;overflow:hidden}
-    header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #d8e0ec}strong{margin-right:auto;font-size:12px;letter-spacing:.03em}
+    header{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #d8e0ec}header span{display:flex;gap:6px;flex-wrap:wrap}strong{margin-right:auto;font-size:12px;letter-spacing:.03em}
     button,summary{font:inherit;color:inherit;cursor:pointer}button{border:1px solid #c4cede;border-radius:7px;background:transparent;padding:5px 10px}button:focus-visible,summary:focus-visible{outline:2px solid #438cf5;outline-offset:2px}
-    .stage{height:min(400px,65vh);min-height:180px;overflow:auto;padding:12px}.stage svg[role=img]{display:block;width:100%;height:auto;max-height:100%}section.expanded [data-circuit-preview]{justify-content:flex-start!important;align-items:flex-start!important;width:max-content!important;min-width:100%;height:auto!important;overflow:visible!important}section.expanded .stage svg[role=img]{width:auto;max-width:none!important;max-height:none!important}
+    .stage{height:min(400px,65vh);min-height:180px;overflow:auto;padding:12px}.stage svg[role=img]{display:block;width:100%;height:auto;max-height:100%}section.expanded [data-circuit-preview]{justify-content:flex-start!important;align-items:flex-start!important;width:var(--drawing-width)!important;height:auto!important;overflow:visible!important}section.expanded .stage svg[role=img]{max-width:none!important;max-height:none!important}
+    section.expanded .stage{cursor:grab;user-select:none;-webkit-user-select:none}section.expanded .stage:active{cursor:grabbing}
     [data-circuit-mark]{pointer-events:none;vector-effect:non-scaling-stroke}[data-circuit-mark=highlight]{stroke:#9b94eb;stroke-width:2;fill:#9b94eb;fill-opacity:.1}[data-circuit-mark=point]{fill:#4f46ce;stroke:#4f46ce1a;stroke-width:10;paint-order:stroke fill}
     p{margin:0;padding:12px;color:#b13f53}p:empty{display:none}details{border-top:1px solid #d8e0ec;padding:8px 12px}summary{width:fit-content;color:#62718a}pre{overflow:auto;max-height:220px;white-space:pre;font:12px ui-monospace,monospace}
     @media(prefers-color-scheme:dark){section{color:#e1e9f5;background:#101827;border-color:#303e53}header,details{border-color:#303e53}button{border-color:#465770}summary{color:#9daec5}p{color:#ffa6b3}}
@@ -37,10 +38,27 @@ function mount(root,source,options){
   previews.get(root)?.dispose();
   const shadow=root.shadowRoot || root.attachShadow({mode:'open'});
   shadow.adoptedStyleSheets=[style];
-  shadow.innerHTML=`<section aria-label="Circuit preview"><header><strong>LIVE CIRCUIT</strong><button type="button" data-play>Pause</button><button type="button" data-size>Actual size</button></header><div class="stage"></div><p role="alert"></p><details><summary>Falstad source</summary><pre></pre></details></section>`;
+  shadow.innerHTML=`<section aria-label="Circuit preview"><header><strong>LIVE CIRCUIT</strong><button type="button" data-play>Pause</button><span><button type="button" aria-label="Zoom out" data-out>−</button><button type="button" aria-label="Zoom in" data-in>+</button><button type="button" data-fit>Fit</button><button type="button" data-size>Actual size</button></span></header><div class="stage"></div><p role="alert"></p><details><summary>Falstad source</summary><pre></pre></details></section>`;
   shadow.querySelector('pre').textContent=source;
   const stage=shadow.querySelector('.stage'), play=shadow.querySelector('[data-play]');
   let circuit,paused=false,active=true,disposed=false;
+  const section=shadow.querySelector('section');
+  let zoom;
+  function setZoom(scale){
+    const svg=stage.querySelector('svg[role=img]');
+    if(!svg)return;
+    const initial=zoom===undefined;
+    const box=svg.getBoundingClientRect(),view=stage.getBoundingClientRect();
+    const x=(view.left+stage.clientWidth/2-box.left)/box.width;
+    const y=(view.top+stage.clientHeight/2-box.top)/box.height;
+    zoom=scale;
+    section.classList.toggle('expanded',scale>0);
+    stage.style.setProperty('--drawing-width',svg.viewBox.baseVal.width*scale+'px');
+    if(initial)return;
+    stage.scrollLeft=scale ? 12+x*svg.clientWidth-stage.clientWidth/2 : 0;
+    stage.scrollTop=scale ? 12+y*svg.clientHeight-stage.clientHeight/2 : 0;
+    drawMarks();
+  }
   let highlight=null,point=null;
   function drawMarks(){
     marks.disconnect();
@@ -73,6 +91,15 @@ function mount(root,source,options){
       try{
         if(new TextEncoder().encode(source).length>1024*1024)throw Error('Circuit exceeds the size limit.');
         circuit=mountCircuit(stage,source,{theme:dark.matches?'dark':'light',paused:true,drawingStyle});
+        if(zoom===undefined){
+          const svg=stage.querySelector('svg[role=img]');
+          let smallest=Infinity;
+          for(const label of svg.querySelectorAll('text')){
+            const size=parseFloat(getComputedStyle(label).fontSize);
+            if(size>0)smallest=Math.min(smallest,size);
+          }
+          setZoom(12/smallest);
+        }
         shadow.querySelector('[role=alert]').textContent='';play.disabled=false;preview.update();drawMarks();
       }catch(error){
         stage.replaceChildren();shadow.querySelector('[role=alert]').textContent=error.message;
@@ -84,7 +111,7 @@ function mount(root,source,options){
       highlight=value.highlight;point=value.point;
       if(disposed)return;
       drawMarks();
-      if(!changed||!shadow.querySelector('section').classList.contains('expanded'))return;
+      if(!changed||!zoom)return;
       const mark=stage.querySelector('[data-circuit-mark="'+changed+'"]');
       if(!mark)return;
       const box=mark.getBoundingClientRect(),view=stage.getBoundingClientRect();
@@ -99,11 +126,24 @@ function mount(root,source,options){
     dispose(){if(disposed)return;disposed=true;marks.disconnect();size.disconnect();observer.unobserve(root);circuit?.dispose();previews.delete(root);},
   };
   play.onclick=()=>{paused=!paused;play.textContent=paused?'Play':'Pause';preview.update();};
-  shadow.querySelector('[data-size]').onclick=event=>{
-    const expanded=shadow.querySelector('section').classList.toggle('expanded');
-    event.target.textContent=expanded?'Fit':'Actual size';
-    drawMarks();
+  shadow.querySelector('[data-size]').onclick=()=>setZoom(1);
+  shadow.querySelector('[data-fit]').onclick=()=>setZoom(0);
+  function stepZoom(factor){
+    const svg=stage.querySelector('svg[role=img]');
+    if(svg)setZoom(Math.min(8,Math.max(.01,svg.getScreenCTM().a*factor)));
+  }
+  shadow.querySelector('[data-in]').onclick=()=>stepZoom(1.25);
+  shadow.querySelector('[data-out]').onclick=()=>stepZoom(.8);
+  stage.onpointerdown=event=>{
+    if(!zoom||event.pointerType!=='mouse'||event.button!==0)return;
+    const x=stage.scrollLeft+event.clientX,y=stage.scrollTop+event.clientY;
+    stage.setPointerCapture(event.pointerId);
+    stage.onpointermove=event=>{
+      stage.scrollLeft=x-event.clientX;
+      stage.scrollTop=y-event.clientY;
+    };
   };
+  stage.onlostpointercapture=()=>{stage.onpointermove=null;};
   previews.set(root,preview);observer.observe(root);preview.render();
   return preview;
 }

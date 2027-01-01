@@ -115,7 +115,21 @@ const server=http.createServer((req,res)=>{
       assert.equal(await sketch.evaluate(el=>el.outerHTML.includes('data:font')),false,'No embedded font on live frames');
       assert.match(await page.evaluate(()=>getComputedStyle(document.querySelector('#sketch-circuit').shadowRoot.querySelector('svg[role=img] text')).fontFamily),/Gallery Ink/);
       await page.evaluate(()=>{sketchPreview.dispose();document.querySelector('#sketch-circuit').remove();});
-      const pan=page.locator('#pan-circuit');await pan.getByRole('button',{name:'Actual size',exact:true}).click();
+      const pan=page.locator('#pan-circuit');
+      const labelSize=()=>pan.evaluate(host=>Math.min(...Array.from(host.shadowRoot.querySelectorAll('svg[role=img] text'),label=>parseFloat(getComputedStyle(label).fontSize)*label.getScreenCTM().a)));
+      const initial=await labelSize();
+      assert(initial>=11.99,'Default labels remain readable at 300px, got '+initial);
+      await pan.getByRole('button',{name:'Zoom in'}).click();
+      assert(await labelSize()>initial,'Zoom enlarges labels');
+      await pan.getByRole('button',{name:'Zoom out'}).click();
+      assert(Math.abs(await labelSize()-initial)<.01,'Zoom restores original scale');
+      await pan.getByRole('button',{name:'Actual size',exact:true}).click();
+      assert(await pan.locator('svg[role=img]').evaluate(svg=>Math.abs(svg.getScreenCTM().a-1)<.001),'Actual size uses native units');
+      const stageBox=await pan.locator('.stage').boundingBox();
+      await page.mouse.move(stageBox.x+180,stageBox.y+180);
+      await page.mouse.down();await page.mouse.move(stageBox.x+80,stageBox.y+80);await page.mouse.up();
+      assert(await pan.locator('.stage').evaluate(stage=>stage.scrollLeft>=99&&stage.scrollTop>=99),'Mouse drag pans both axes');
+      await pan.locator('.stage').evaluate(stage=>stage.scrollTo(0,0));
       const panResult=await page.evaluate(()=>{
         const shadow=document.querySelector('#pan-circuit').shadowRoot,stage=shadow.querySelector('.stage');
         const component=panPreview.targets().at(-1).component;
@@ -129,6 +143,7 @@ const server=http.createServer((req,res)=>{
       assert(await pan.locator('.stage').evaluate(stage=>stage.scrollLeft===0&&stage.scrollTop===0),'Animation preserves manual pan');
       assert(await page.evaluate(()=>{const stage=document.querySelector('#pan-circuit').shadowRoot.querySelector('.stage');panPreview.mark({highlight:panPreview.targets().at(-1).component,point:panPreview.targets().at(-1).component});return stage.scrollLeft>0&&stage.scrollTop>0;}),'Changed point pans with unchanged highlight');
       await pan.getByRole('button',{name:'Fit',exact:true}).click();
+      assert(await pan.locator('.stage').evaluate(stage=>stage.scrollWidth===stage.clientWidth&&stage.scrollHeight===stage.clientHeight),'Fit shows the whole drawing');
       assert(await page.evaluate(()=>{const stage=document.querySelector('#pan-circuit').shadowRoot.querySelector('.stage');stage.scrollTop=0;panPreview.mark({highlight:0,point:null});return stage.scrollTop===0;}),'Fit mode does not pan');
       await page.evaluate(()=>document.querySelector('#pan-circuit').remove());
       await page.evaluate(()=>{const host=document.createElement('div');host.id='bad-circuit';document.body.append(host);HeyBossCircuits.mount(host,'unsupported 0 0 10 10 0');});

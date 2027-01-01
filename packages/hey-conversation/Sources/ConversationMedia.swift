@@ -190,7 +190,6 @@ private struct ConversationSlides: View {
                             ConversationSlideBlock(block: block, assets: deck.assets, drawingStyle: drawingStyle, cue: cue, ref: ref, cover: deck.slides[index - 1].count == 1,
                                                    mediaHeight: max(230, height * (deck.slides[index - 1].count <= 2 ? 0.7 : 0.5)))
                                 .padding(4)
-                                .background(cue?.highlight == ref && cue?.highlightBox == nil ? Color(red: 238 / 255, green: 236 / 255, blue: 255 / 255) : .clear, in: RoundedRectangle(cornerRadius: 5))
                                 .overlay { if cue?.highlight == ref && cue?.highlightBox == nil { RoundedRectangle(cornerRadius: 5).stroke(Color(red: 155 / 255, green: 148 / 255, blue: 235 / 255), lineWidth: 2).padding(-6).allowsHitTesting(false) } }
                                 .overlay(alignment: .topLeading) {
                                     if cue?.point == ref && cue?.pointBox == nil {
@@ -259,6 +258,11 @@ private struct ConversationSlideBlock: View {
     let ref: String
     let cover: Bool
     let mediaHeight: CGFloat
+    @State private var enlarged: ConversationSlideDeck.Block.Part?
+
+    private func asset(_ path: String) -> String? {
+        assets[path] ?? assets[path.removingPercentEncoding ?? path] ?? (path.hasPrefix("data:") ? path : nil)
+    }
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -271,15 +275,16 @@ private struct ConversationSlideBlock: View {
                             ForEach(rows[row].indices, id: \.self) { column in
                                 Text((try? AttributedString(markdown: rows[row][column])) ?? AttributedString(rows[row][column]))
                                     .font(drawingStyle.font(size: 22, weight: row == 0 ? .semibold : .regular))
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
-                        if row == 0 { Rectangle().fill((drawingStyle.inkColor ?? Color.indigo).opacity(0.25)).frame(height: drawingStyle.strokeWidth ?? 1) }
+                        if row == 0 { Rectangle().fill((drawingStyle.inkColor ?? Color.indigo).opacity(0.25)).frame(height: drawingStyle.strokeWidth ?? 1).gridCellUnsizedAxes(.vertical) }
                     }
                 }.padding(20).background(drawingStyle.fillColor ?? Color.indigo.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
             } else {
             ForEach(Array(block.parts.enumerated()), id: \.offset) { _, part in
-                if let path = part.image, let url = assets[path] ?? assets[path.removingPercentEncoding ?? path] ?? (path.hasPrefix("data:") ? path : nil),
+                if let path = part.image, let url = asset(path),
                    let comma = url.firstIndex(of: ","),
                    let data = url[..<comma].contains(";base64") ? Data(base64Encoded: String(url[url.index(after: comma)...])) : String(url[url.index(after: comma)...]).removingPercentEncoding?.data(using: .utf8) {
                     if url.hasPrefix("data:image/svg+xml") || url.hasPrefix("data:application/x-falstad") {
@@ -313,6 +318,9 @@ private struct ConversationSlideBlock: View {
                                 }.allowsHitTesting(false).accessibilityHidden(true)
                             }
                             .accessibilityLabel(part.text)
+                            .onTapGesture { enlarged = part }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityHint("Zoom diagram")
                     }
                 } else if part.image != nil {
                     Label(part.text.isEmpty ? "Image unavailable" : part.text, systemImage: "photo")
@@ -329,6 +337,14 @@ private struct ConversationSlideBlock: View {
             }
             }
         }
+        .sheet(item: $enlarged) { part in
+            if let path = part.image, let url = asset(path) {
+                ConversationMediaWeb(visual: ConversationVisual(id: path, at: 0, title: part.text, kind: "Image"),
+                                     payload: ["src": url], cue: cue, ref: ref, active: scenePhase == .active, retry: {})
+                    .presentationDragIndicator(.visible)
+            }
+        }
+        .onChange(of: ref) { enlarged = nil }
     }
 }
 
@@ -344,7 +360,11 @@ struct ConversationSlideDeck: Decodable {
                 line.trimmingCharacters(in: CharacterSet(charactersIn: "| ")).components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
             }
         }
-        struct Part { var text: String; var image: String? }
+        struct Part: Identifiable {
+            var text: String
+            var image: String?
+            var id: String { image ?? text }
+        }
         var parts: [Part] {
             guard !code else { return [Part(text: text)] }
             let source = text as NSString

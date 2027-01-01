@@ -44,6 +44,41 @@ const server=http.createServer((req,res)=>{
         await page.route('**/*',route=>{if(!route.request().url().startsWith(origin)){remote.push(route.request().url());return route.abort();}return route.continue();});
         await page.goto(origin);
         const drawingStyle={fontFamily:'Georgia, serif',ink:'#203c58',fill:'#edf5ff',paper:'#fff9e8',strokeWidth:4,roughness:1.5,seed:42};
+        await page.setViewportSize({width:350,height:780});
+        const dense={drawingStyle:{paper:'#171b25',ink:'#edf2ff',fill:'#303e54'},assets:payload.assets,
+          markdown:'# Incident\n\nStop writes\n\n> Rollback threshold\n\nKey | Value\n--- | ---\nShard | '+ 'a1b2c3d4'.repeat(12)+'\nStatus | Ready\n\n---\n\n![Chart](diagram.svg)\n\n---\n\n'+['UTC 24','---','1024'].map(value=>Array(24).fill(value).join('|')).join('\n')};
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'dense'},{slides}),encode(dense));
+        for(const [ref,surface] of [['s1-e2','rgba(0, 0, 0, 0)'],['s1-e3','rgb(48, 62, 84)']]){
+          await page.evaluate(highlight=>media.cue({highlight}),ref);
+          assert.equal(await page.locator('.slide-highlight').evaluate(el=>getComputedStyle(el).backgroundColor),surface);
+        }
+        assert.ok(await page.locator('tr > :first-child:visible').evaluateAll(cells=>cells.length===3 && cells.every(cell=>{const range=document.createRange();range.selectNodeContents(cell);return range.getClientRects().length===1;})));
+        const read=page.locator('#presentationFit'),view=page.locator('.slide-viewport');
+        await page.evaluate(()=>media.cue({index:2}));
+        await page.locator('.slide-page:visible img').evaluate(img=>img.decode());
+        const fitted=await page.locator('.slide-page:visible img').boundingBox();
+        await read.click();
+        assert.ok((await page.locator('.slide-page:visible img').boundingBox()).width>=800);
+        const edge={ref:'s2-e1',x:.91,y:.4,w:.05,h:.1};
+        await page.evaluate(box=>media.cue({highlightBox:box}),edge);
+        await checkBox(page,'.slide-page:not([hidden]) img',edge);
+        await checkCueVisible(page,'highlight');
+        assert.equal((await page.locator('.slide-page:visible img').boundingBox()).width,800);
+        assert.ok(await view.evaluate(el=>el.scrollLeft>300));
+        await page.evaluate(box=>media.cue({highlightBox:{...box,x:.01}}),edge);
+        await checkCueVisible(page,'highlight');
+        assert.ok(await view.evaluate(el=>el.scrollLeft<50));
+        await read.click();
+        assert.ok(Math.abs((await page.locator('.slide-page:visible img').boundingBox()).width-fitted.width)<1);
+        await page.evaluate(()=>media.cue({index:3}));
+        await read.click();
+        assert.ok(await view.evaluate(el=>{el.scrollLeft=el.scrollWidth;return el.scrollLeft>1000 && el.querySelector('section:not([hidden]) td:last-child').getBoundingClientRect().right<=el.getBoundingClientRect().right+1;}));
+        await page.evaluate(()=>media.cue({index:1}));
+        assert.equal(await read.textContent(),'Read');
+        await read.click();
+        assert.ok(await view.evaluate(el=>{el.scrollTop=el.scrollHeight;return el.scrollTop>0;}));
+        await read.click();
+        await page.setViewportSize({width:1200,height:800});
         const styled={markdown:'# Styled slide\n\n> A quotation\n\n`Code`\n\n![Original](diagram.svg)',assets:payload.assets};
         const slideAppearance=()=>page.evaluate(()=>{
           const style=selector=>getComputedStyle(document.querySelector(selector));
@@ -74,7 +109,7 @@ const server=http.createServer((req,res)=>{
         assert.deepEqual(await headingTypography(),classicHeading,'Custom typography must not leak to the next deck');
         assert.equal(await page.evaluate(()=>[...document.fonts].some(font=>/^"?Gallery Ink"?$/.test(font.family))),false,'Classic and custom decks must not load Gallery Ink');
         const sketchStyle={...drawingStyle,fontFamily:'Gallery Ink, Chalkboard SE, Bradley Hand, Segoe Print, Comic Sans MS, cursive'};
-        const gallery={markdown:'# A little ink, a clear idea\n\nHandwritten slides should feel warm and stay easy to read.\n\n- Think in pictures\n- Keep the details that matter\n- Leave room for the next idea\n\n> Café, naïve, résumé — 0123456789',drawingStyle:sketchStyle};
+        const gallery={markdown:'# A little ink, a clear idea\n\nHandwritten slides should feel warm and stay easy to read.\n\n- Think in pictures\n- Keep the details that matter\n- Leave room for the next idea\n\n> **0.5%** Café, naïve, résumé — 0123456789',drawingStyle:sketchStyle};
         await page.evaluate(slides=>{
           const load=FontFace.prototype.load;
           window.galleryFontRequested=0;window.galleryReadyResolved=false;
@@ -100,6 +135,7 @@ const server=http.createServer((req,res)=>{
           context.font='40px "Gallery Ink", monospace';const ink=context.measureText('Handwritten gallery').width;
           context.font='40px monospace';return ink!==context.measureText('Handwritten gallery').width;
         }),true,'Gallery Ink must provide the rendered glyphs');
+        assert.ok(await page.locator('blockquote strong').evaluate(el=>parseFloat(getComputedStyle(el).webkitTextStrokeWidth)>0));
         if(process.env.SLIDES_SCREENSHOT) {
           await page.screenshot({path:process.env.SLIDES_SCREENSHOT+'-'+name+'-gallery.png'});
           await page.setViewportSize({width:390,height:844});await page.evaluate(()=>media.setActive(true));

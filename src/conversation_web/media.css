@@ -27,6 +27,7 @@
 #presentationSlides .slide-content > h1:only-child { font-size: 64px; line-height: 1.05; letter-spacing: -.04em }
 #presentationSlides h1, #presentationSlides h2, #presentationSlides h3, #presentationSlides h4, #presentationSlides h5, #presentationSlides h6 { font-weight: 700; line-height: 1.15; letter-spacing: -.025em; margin: 0 0 24px }
 #presentationSlides.slide-custom-font .slide-content :is(h1,h2,h3,h4,h5,h6) { line-height: 1.25; letter-spacing: normal }
+#presentationSlides.slide-gallery strong { -webkit-text-stroke: .065em }
 #presentationSlides h1 { font-size: 44px }
 #presentationSlides h2 { font-size: 36px }
 #presentationSlides h3 { font-size: 30px }
@@ -36,9 +37,9 @@
 #presentationSlides li { padding-left: 4px; margin: 0 0 10px }
 #presentationSlides li > p { margin-bottom: 8px }
 #presentationSlides img { display: inline-block; max-width: 100%; max-height: var(--slide-media-height); object-fit: contain; vertical-align: middle }
-#presentationSlides p:has(> img:only-child), #presentationSlides p:has(> .slide-circuit:only-child) { text-align: center }
-#presentationSlides p > img:only-child { display: block; width: 100%; margin: auto }
-#presentationSlides .slide-content > p:only-child > img:only-child { max-height: calc(var(--slide-media-height) + 120px) }
+#presentationSlides p:has(> img.slide-image), #presentationSlides p:has(> .slide-circuit:only-child) { text-align: center }
+#presentationSlides p > img.slide-image { display: block; width: 100%; margin: auto }
+#presentationSlides .slide-content > p:only-child > img.slide-image { max-height: calc(var(--slide-media-height) + 120px) }
 #presentationSlides blockquote { border-left: var(--slide-stroke, 3px) solid var(--slide-ink, #9b94eb); padding: 10px 24px; color: var(--slide-ink, #4e5870); background: var(--slide-fill, #efedf6) }
 #presentationSlides blockquote > :last-child { margin-bottom: 0 }
 #presentationSlides code { font: .78em/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--slide-fill, #eeedf3); border-radius: 5px; padding: 2px 5px }
@@ -46,11 +47,19 @@
 #presentationSlides pre code { padding: 0; background: transparent }
 #presentationSlides table { width: 100%; border-collapse: collapse; font-size: .85em }
 #presentationSlides th, #presentationSlides td { text-align: left; padding: 10px 14px; border-bottom: var(--slide-stroke, 1px) solid var(--slide-ink, #dfe3ed) }
+#presentationSlides tr > :first-child:nth-last-child(2) { min-width: 5em }
+#presentationSlides .slide-viewport.reading { overflow: auto; background: var(--slide-paper, #fff) }
+#presentationSlides .reading .slide-canvas { position: static; min-width: 100%; min-height: 100%; display: grid; align-items: center }
+#presentationSlides .reading .slide-page { position: static; min-width: 0; overflow: visible; padding: 32px }
+#presentationSlides .reading .slide-content { position: relative; inset: auto }
+#presentationSlides .reading .slide-content > :is(h1,h2,h3) { font-size: 30px }
+#presentationSlides .reading :is(th,td) { min-width: 5em }
+#presentationSlides .reading .slide-page .slide-content > p > img.slide-image { width: auto; min-width: 100%; max-width: none; max-height: none }
 #presentationSlides th { background: var(--slide-fill, #eeedf3); font-weight: 600 }
 #presentationSlides .slide-missing { color: var(--slide-ink, #737c90); font-style: italic }
 #presentationSlides .slide-circuit { display: block; width: 100%; text-align: left }
 #presentationSlides [data-slide-ref] { position: relative; border-radius: 5px }
-#presentationSlides .slide-highlight { background: #eeecff; outline: 2px solid #9b94eb; outline-offset: 5px }
+#presentationSlides .slide-highlight { outline: 3px solid var(--slide-ink, #756cca); outline-offset: 5px }
 #presentationSlides .slide-point::before { content: ""; position: absolute; left: -27px; top: .5em; width: 12px; height: 12px; border-radius: 50%; background: var(--slide-ink, #4f46ce); box-shadow: 0 0 0 5px #4f46ce1a; pointer-events: none }
 .conversation-media .media-cue { position: absolute; pointer-events: none; border-radius: 5px }
 .conversation-media .media-highlight { outline: 2px solid #9b94eb; outline-offset: 3px; background: #9b94eb1a }
