@@ -1059,7 +1059,10 @@ let presentationChat, presentationMedia, presentationLatest, presentationWord=''
 let presentationSlideState, presentationSlideSerial;
 let presentationMediaVersion=0;
 const presentationView=window.HeyBossMedia.mount($('presentationMedia'), {
-  retry:()=>void presentationMedia?.loadImage?.(),
+  retry:()=>{
+    if(presentationMedia?.loadImage)void presentationMedia.loadImage();
+    else if(presentationMedia)selectPresentationMedia(presentationMedia);
+  },
   hide:()=>{selectPresentationMedia(null);$('maximize').focus({preventScroll:true});}
 });
 addEventListener('slidechange',event=>{
@@ -1101,7 +1104,7 @@ function displayPresentationImage(source) {
   presentationView.show(presentationMedia.visual,{src:source.src});
 }
 function displayPresentationCircuit(card) {
-  presentationView.show(card.visual,{falstad:card.circuitSource});
+  presentationView.show(card.visual,{falstad:card.circuitSource}).catch(notice);
 }
 async function displayPresentationSlides(card) {
   const version=presentationMediaVersion;

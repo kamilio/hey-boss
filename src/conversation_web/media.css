@@ -54,7 +54,7 @@
 #presentationSlides .reading .slide-content { position: relative; inset: auto }
 #presentationSlides .reading .slide-content > :is(h1,h2,h3) { font-size: 30px }
 #presentationSlides .reading :is(th,td) { min-width: 5em }
-#presentationSlides .reading .slide-page .slide-content > p > img.slide-image { width: auto; min-width: 100%; max-width: none; max-height: none }
+#presentationSlides .reading .slide-page .slide-content img.slide-image { width: auto; min-width: 100%; max-width: none; max-height: none }
 #presentationSlides th { background: var(--slide-fill, #eeedf3); font-weight: 600 }
 #presentationSlides .slide-missing { color: var(--slide-ink, #737c90); font-style: italic }
 #presentationSlides .slide-circuit { display: block; width: 100%; text-align: left }

@@ -129,16 +129,17 @@ body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])
 #talk[data-capturing] { color: var(--active) }
 #talk[data-duet]:not([data-capturing]) #levels { opacity: .35 }
 #talk[data-duet][data-reply] #voice-divider { display: block; width: 1px; height: 22px; background: var(--line) }
-#talk[data-duet][data-reply]:not([data-busy]) #replyState { display: block; width: 18px; height: 18px; color: var(--text) }
-#talk[data-busy]:not([data-duet]) #voiceState { display: none }
-#talk[data-busy] #processing { display: block; width: 18px; height: 18px; color: var(--text) }
+#talk[data-duet][data-reply] #replyState { display: block; width: 18px; height: 18px; color: var(--text) }
 #talk:disabled { opacity: 1; cursor: default }
 @media (prefers-reduced-motion: no-preference) {
   .icon-button:enabled, #talk:enabled { transition: scale 120ms ease-out }
   .icon-button:enabled:active, #talk:enabled:active { scale: .92; transition-duration: 40ms }
-  #talk[data-busy] #processing { animation: dictation-spin .8s steps(8) infinite }
+  #talk[data-busy]:not([data-duet]) #voiceState, #talk[data-duet][data-busy] #replyState { display: none }
+  #talk[data-busy] #processing { display: block; width: 18px; height: 18px; color: var(--text); animation: dictation-spin .8s steps(8) infinite }
+  #talk[data-busy]:not([data-duet]) > span::after { content: ""; position: absolute; inset: -2px; border-radius: 18px; background: color-mix(in srgb, var(--accent) 12%, transparent); box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 30%, transparent); pointer-events: none; animation: dictation-breathe .95s ease-in-out infinite alternate }
   #levels rect { transition: height .08s linear, y .08s linear }
 }
+@keyframes dictation-breathe { from { opacity: .55 } to { opacity: 1 } }
 @keyframes dictation-spin { to { transform: rotate(360deg) } }
 .controls:has(#talk[data-phase=disconnected]) :is(#mute, #pause, #interrupt) { display: none }
 .controls:has(#statusBadge[data-alert]) #talk { margin-right: 0 }

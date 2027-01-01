@@ -31,7 +31,7 @@ function slideSources(markdown) {
 let galleryInkLoading;
 function loadGalleryInk() {
   // Keep native WKWebView and browser slides offline; decode only for selected decks.
-  return galleryInkLoading??=import('../../assets/fonts/GalleryInk-Regular.woff2').then(({default:font})=>new FontFace('Gallery Ink',font.buffer).load()).then(font=>document.fonts.add(font));
+  return galleryInkLoading??=import('../../assets/fonts/GalleryInk-Regular.woff2').then(({default:font})=>new FontFace('Gallery Ink',font.buffer).load()).then(font=>document.fonts.add(font)).catch(error=>{galleryInkLoading=null;throw error;});
 }
 
 let circuitsLoading;
@@ -115,8 +115,8 @@ window.HeyBossMedia = {
       fit=!fit;zoom=1;layout();
       if(deck) {
         deck.viewport.scrollTop=deck.viewport.scrollLeft=0;
-        pendingPan=['highlight','point'];panCues();
       } else readingOrigin();
+      followCues();
     };
     function magnify(factor, x, y) {
       const before=image.getBoundingClientRect();
@@ -127,6 +127,7 @@ window.HeyBossMedia = {
       const after=image.getBoundingClientRect();
       stage.scrollLeft+=after.left+anchorX*after.width-x;
       stage.scrollTop+=after.top+anchorY*after.height-y;
+      followCues();
     }
     stage.ondblclick=event=>{if(circuit || deck)return;event.preventDefault();magnify(zoom>1?1/zoom:2,event.clientX,event.clientY);};
     let pinch;
@@ -145,7 +146,24 @@ window.HeyBossMedia = {
     get('presentationRetry').onclick=()=>{get('presentationRetry').hidden=true;get('presentationLoading').hidden=false;retry?.();};
     get('hidePresentationMedia').hidden=!hide;
     get('hidePresentationMedia').onclick=()=>hide?.();
-    const observer=new ResizeObserver(()=>{layout();panCues();});observer.observe(stage);
+    function followCues() {
+      pendingPan=['highlight','point'].filter(name=>cues[name] || cues[name+'Box']);
+      panCues();
+    }
+    let landscape,layoutFrame;
+    function reflow() {
+      layout();
+      if(!stage.clientWidth || !stage.clientHeight)return;
+      const wide=stage.clientWidth>stage.clientHeight;
+      if(landscape!==undefined && wide!==landscape)followCues();
+      else panCues();
+      landscape=wide;
+    }
+    const observer=new ResizeObserver(()=>{
+      cancelAnimationFrame(layoutFrame);
+      layoutFrame=requestAnimationFrame(reflow);
+    });
+    observer.observe(stage);
     function layoutCues() {
       for(const {element,target,box} of boxes) {
         const bounds=target.getBoundingClientRect(),parent=element.parentElement,parentBounds=parent.getBoundingClientRect();
@@ -172,12 +190,16 @@ window.HeyBossMedia = {
       const targets=boxes.filter(({name,element})=>pendingPan.includes(name) && !element.hidden);
       if(deck)for(const name of pendingPan) {
         const element=deck.host.querySelector('.slide-'+name);
-        if(element)targets.push({element});
+        if(element)targets.push({element,name});
       }
       if(!targets.length)return;
       const bounds=targets.map(({element})=>element.getBoundingClientRect());
-      const left=Math.min(...bounds.map(box=>box.left)),right=Math.max(...bounds.map(box=>box.right));
-      const top=Math.min(...bounds.map(box=>box.top)),bottom=Math.max(...bounds.map(box=>box.bottom));
+      let left=Math.min(...bounds.map(box=>box.left)),right=Math.max(...bounds.map(box=>box.right));
+      let top=Math.min(...bounds.map(box=>box.top)),bottom=Math.max(...bounds.map(box=>box.bottom));
+      // Centering separated cues can leave both offscreen. Prefer the pointer on ties.
+      if(targets.length>1 && (right-left>scroller.clientWidth || bottom-top>scroller.clientHeight)) {
+        ({left,right,top,bottom}=bounds[targets.findIndex(target=>target.name==='point')]);
+      }
       const viewport=scroller.getBoundingClientRect(),x=viewport.left+scroller.clientLeft,y=viewport.top+scroller.clientTop;
       // Only new targets move the viewport. Replayed state and later layouts retain manual pan.
       pendingPan=[];
@@ -245,7 +267,7 @@ window.HeyBossMedia = {
       const next={ArrowRight:deck.index+1,ArrowLeft:deck.index-1,ArrowDown:deck.index+1,ArrowUp:deck.index-1,' ':deck.index+(event.shiftKey?-1:1),PageDown:deck.index+1,PageUp:deck.index-1,Home:1,End:deck.pages.length}[event.key];
       if(next!==undefined){event.preventDefault();navigate(next,true);}
     });
-    async function showSlides(encoded) {
+    function showSlides(encoded) {
       if(deck && source===encoded)return deck.ready;
       clear(true);
       const payload=JSON.parse(decode(encoded));
@@ -289,7 +311,7 @@ window.HeyBossMedia = {
         page.setAttribute('aria-label',`Slide ${i+1} of ${sources.length}`);
         const content=document.createElement('div');content.className='slide-content';content.innerHTML=markdown.parse(slide.body);page.append(content);
         // Cue overlays become siblings of the image after layout.
-        for(const img of content.querySelectorAll("p > img:only-child"))img.classList.add("slide-image");
+        for(const img of content.querySelectorAll(":is(p,li,blockquote) > img:only-child"))img.classList.add("slide-image");
         const blocks=[...content.children].flatMap(element=>element.matches('ul,ol')?[...element.children]:[element]);
         snapshot.push(`Slide ${i+1} of ${sources.length}`);
         let count=0;
@@ -316,7 +338,11 @@ window.HeyBossMedia = {
       for(const page of pages)observer.observe(page.firstElementChild);
       for(const image of host.querySelectorAll('img'))image.onload=layout;
       current.previous.onclick=()=>navigate(current.index-1,true);current.next.onclick=()=>navigate(current.index+1,true);
-      const pending=cues;navigate(pending.index || 1);cues=pending;renderCues();layout();
+      const pending=cues;
+      navigate(pending.index);
+      if(!current.index)navigate(1);
+      if(pending.index===current.index || pending.index==null)cues=pending;
+      renderCues();layout();
       const text=snapshot.join('\n').trim();
       current.ready=(async()=>{
         if(host.style.getPropertyValue('--slide-font').split(',').some(font=>font.trim().toLowerCase()==='gallery ink')) {
@@ -364,19 +390,33 @@ window.HeyBossMedia = {
         get('presentationRetry').hidden=true;
         if(data.error){failed();return;}
         if(data.slides!=null) {
-          try{return await showSlides(data.slides);}catch(error){if(!deck || source===data.slides){clear();failed();}throw error;}
+          let current;
+          try {
+            const ready=showSlides(data.slides);
+            current=deck;
+            return await ready;
+          } catch(error) {
+            if(!current || deck===current){clear();failed();}
+            throw error;
+          }
         } else if(data.falstad!=null) {
           if(source===data.falstad)return;
           clear(true);image.hidden=true;get('presentationPaper').hidden=true;
           const host=document.createElement('div');host.id='presentationCircuit';stage.append(host);
           source=data.falstad;
-          await loadCircuits();
-          if(source!==data.falstad || get('presentationCircuit')!==host)return;
-          circuit=window.HeyBossCircuits.mount(host,data.falstad,next.drawingStyle);circuit.setActive(active);renderCues();
+          try {
+            await loadCircuits();
+            if(get('presentationCircuit')!==host)return;
+            circuit=window.HeyBossCircuits.mount(host,data.falstad,next.drawingStyle);
+            circuit.setActive(active);renderCues();
+          } catch(error) {
+            if(get('presentationCircuit')===host){clear(true);failed();}
+            throw error;
+          }
         } else {
           const url=data.src || (data.svg?'data:image/svg+xml;base64,'+data.svg:data.png?'data:image/png;base64,'+data.png:null);
           if(!url){failed();return;}
-          if(image.getAttribute('src')!==url){
+          if(image.getAttribute('src')!==url || (image.complete && !image.naturalWidth)){
             dimensions=null;
             image.style.width=image.style.height='';
             const svg=data.svg || (url.startsWith('data:image/svg+xml;base64,')?url.slice(26):null);
@@ -386,6 +426,7 @@ window.HeyBossMedia = {
                 if(bounds?.width>0 && bounds.height>0)dimensions={width:bounds.width,height:bounds.height};
               } catch { failed();return; }
             }
+            if(image.getAttribute('src')===url)image.removeAttribute('src');
             get('presentationLoading').hidden=false;image.src=url;
           }
           else if(image.complete){get('presentationLoading').hidden=true;layout();}
@@ -396,7 +437,7 @@ window.HeyBossMedia = {
       get slideCount() {return deck?.pages.length || 0;},
       failed,
       setActive(value) {active=value;circuit?.setActive(value);for(const preview of deck?.circuits || [])preview.instance.setActive(value && preview.index===deck.index);if(value){layout();panCues();}},
-      dispose() {clear();observer.disconnect();}
+      dispose() {clear();observer.disconnect();cancelAnimationFrame(layoutFrame);}
     };
   }
 };

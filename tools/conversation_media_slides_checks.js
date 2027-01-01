@@ -43,6 +43,32 @@ const server=http.createServer((req,res)=>{
         page.on('pageerror',error=>errors.push(error.message));
         await page.route('**/*',route=>{if(!route.request().url().startsWith(origin)){remote.push(route.request().url());return route.abort();}return route.continue();});
         await page.goto(origin);
+        // A rejected font must neither remove a newer image nor poison subsequent decks.
+        const handwritten=encode({markdown:'# Pending',drawingStyle:{fontFamily:'Gallery Ink, cursive'}});
+        await page.evaluate(async({slides,src})=>{
+          const load=FontFace.prototype.load;
+          let fail;
+          const requested=new Promise(resolve=>{
+            FontFace.prototype.load=()=>new Promise((_,reject)=>{fail=reject;resolve();});
+          });
+          const old=media.show({kind:'Slides',id:'old'},{slides}).catch(e=>e.message);
+          await requested;
+          FontFace.prototype.load=load;
+          await media.show({kind:'Image',id:'new'},{src});
+          await document.querySelector('#presentationImage').decode();
+          fail(Error('Delayed font failure'));
+          if((await old)!=='Delayed font failure')throw Error('Expected rejected font');
+        },{slides:handwritten,src:payload.assets['diagram.svg']});
+        assert.equal(await page.locator('#presentationImage').evaluate(img=>img.naturalWidth),800);
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'reopen'},{slides}),handwritten);
+        await page.reload();
+        let attempts=0;
+        await page.route('**/retry.svg',route=>route.fulfill({status:++attempts===1?503:200,contentType:'image/svg+xml',body:attempts===1?'':svg}));
+        await page.evaluate(()=>media.show({kind:'Image',id:'retry'},{src:'/retry.svg'}));
+        await page.locator('#presentationRetry').waitFor({state:'visible'});
+        await page.evaluate(()=>media.show({kind:'Image',id:'retry'},{src:'/retry.svg'}));
+        await page.waitForFunction(()=>document.querySelector('#presentationImage').naturalWidth===800);
+        assert.equal(attempts,2);
         const drawingStyle={fontFamily:'Georgia, serif',ink:'#203c58',fill:'#edf5ff',paper:'#fff9e8',strokeWidth:4,roughness:1.5,seed:42};
         await page.setViewportSize({width:350,height:780});
         const dense={drawingStyle:{paper:'#171b25',ink:'#edf2ff',fill:'#303e54'},assets:payload.assets,
@@ -224,6 +250,14 @@ const server=http.createServer((req,res)=>{
         });
         await page.evaluate(()=>media.cue({highlight:'node',highlightBox:{ref:'s1-e1',x:.1,y:.2,w:.3,h:.4}}));
         await checkBox(page,'.slide-page img',{x:.1,y:.2,w:.3,h:.4});
+        await page.setViewportSize({width:390,height:844});
+        await page.locator('#presentationFit').click();
+        await page.evaluate(()=>media.cue({highlightBox:{ref:'s1-e1',x:.7,y:.85,w:.1,h:.05}}));
+        await checkCueVisible(page,'highlight');
+        await page.setViewportSize({width:844,height:390});
+        await page.waitForFunction(()=>document.querySelector('.slide-page img').clientWidth>600);
+        await checkCueVisible(page,'highlight');
+        await page.setViewportSize({width:1200,height:800});
         // Cues received before the deck data must retain their target slide and region.
         await page.evaluate(async slides=>{
           await media.show({kind:'Slides',id:'pending'});
@@ -232,6 +266,12 @@ const server=http.createServer((req,res)=>{
         },encode(payload));
         assert.equal(await page.locator('.slide-navigation [role=status]').textContent(),'2 / 3');
         await checkBox(page,'[data-slide-ref="s2-e2"] img',region);
+        const nested=encode({markdown:'> Nested\n>\n> - ![Map](diagram.svg)',assets:payload.assets});
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'pending'},{slides}),nested);
+        assert.equal(await page.locator('.slide-navigation [role=status]').textContent(),'1 / 1');
+        await page.locator('.slide-page img').evaluate(img=>img.decode());
+        await page.locator('#presentationFit').click();
+        assert.ok(await page.locator('.slide-page img').evaluate(img=>img.clientWidth>=img.naturalWidth));
         // Author HTML, Markdown links and asset URLs cannot execute or request anything.
         const evilSvg='<svg xmlns="http://www.w3.org/2000/svg"><script>parent.pwned=1</script><image href="https://remote.invalid/svg"/><style>@import url(https://remote.invalid/css);</style></svg>';
         const evil={markdown:'# Safe\n\n<img src="https://remote.invalid/html" onerror="window.pwned=1">\n\n![remote](https://remote.invalid/image)\n\n[script](javascript:window.pwned=1)\n\n![SVG](svg)\n\n![mapped](bad)\n\n<iframe src="https://remote.invalid/frame"></iframe>',assets:{svg:'data:image/svg+xml;base64,'+Buffer.from(evilSvg).toString('base64'),bad:'https://remote.invalid/mapped'}};
@@ -240,6 +280,11 @@ const server=http.createServer((req,res)=>{
         assert.deepEqual(remote,[]);assert.equal(await page.evaluate(()=>window.pwned),undefined);
         assert.equal(await page.locator('#presentationSlides script,#presentationSlides iframe,#presentationSlides a').count(),0);
         const circuit='$ 1 0.000005 10 50 5 50\nv 64 160 64 64 0 1 40 5 0\nr 64 64 224 64 0 1000\nc 224 64 224 160 0 0.000001 0\nw 224 160 64 160 0\ng 64 160 64 192 0';
+        await page.route('**/circuits.js',route=>route.abort(),{times:1});
+        assert.equal(await page.evaluate(falstad=>media.show({kind:'Falstad',id:'retry-rc'},{falstad}).catch(e=>e.message),circuit),'Circuit renderer unavailable');
+        await page.evaluate(falstad=>media.show({kind:'Falstad',id:'retry-rc'},{falstad}),circuit);
+        await page.locator('#presentationCircuit svg').first().waitFor();
+        await page.reload();
         let releaseCircuit;
         const circuitGate=new Promise(resolve=>releaseCircuit=resolve);
         await page.route('**/circuits.js',async route=>{await circuitGate;await route.continue();});
@@ -296,6 +341,14 @@ const server=http.createServer((req,res)=>{
         await page.evaluate(()=>media.cue({clear:true}));
         assert.equal(await page.locator('.media-cue').count(),0);
         await page.setViewportSize({width:390,height:844});
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'two-circuits'},{slides}),encode({
+          markdown:'# Two live circuits\n\n![A](rc)\n\n![B](rc)',assets:{rc:'data:application/x-falstad;base64,'+Buffer.from(circuit).toString('base64')}
+        }));
+        const embed=page.locator('.slide-circuit').first();
+        const drawingWidth=()=>embed.locator('svg[role=img]').evaluate(svg=>svg.getBoundingClientRect().width);
+        const initialWidth=await drawingWidth();
+        await embed.getByRole('button',{name:'Zoom in',exact:true}).click();
+        assert.ok(await drawingWidth()>initialWidth,'Zoom in must enlarge a fitted embed');
         // Standalone Read mode must follow narration on both axes without changing zoom
         // or scrolling the conversation around the viewer.
         const wide=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#dfe4fa"/></svg>').toString('base64');
@@ -320,6 +373,12 @@ const server=http.createServer((req,res)=>{
         await checkCueVisible(page,'point');
         await page.evaluate(({near,far})=>media.cue({clear:true,highlight:'near',highlightBox:near,point:'far',pointBox:far}),{near,far});
         await checkCueVisible(page,'highlight');
+        await page.evaluate(({near,far})=>{
+          media.cue({clear:true});
+          media.cue({highlightBox:near,pointBox:far});
+        },{near,far});
+        await checkCueVisible(page,'point');
+        await page.evaluate(({near,far})=>media.cue({clear:true,highlight:'near',highlightBox:near,point:'far',pointBox:far}),{near,far});
         const manuallyPanned=await page.locator('#presentationStage').evaluate(stage=>{
           stage.scrollLeft=100;stage.scrollTop=180;return {x:stage.scrollLeft,y:stage.scrollTop};
         });
@@ -338,6 +397,15 @@ const server=http.createServer((req,res)=>{
         await page.evaluate(box=>media.cue({clear:true,highlight:'back',highlightBox:box}),near);
         await checkCueVisible(page,'highlight');
         assert.deepEqual(await page.evaluate(()=>({x:scrollX,y:scrollY})),outerScroll,'Cue panning must not scroll the outer page');
+        await page.evaluate(async({svg,far})=>{
+          await media.show({kind:'Image',id:'follow'},{svg});
+          await document.querySelector('#presentationImage').decode();
+          media.cue({highlightBox:far});
+        },{svg:wide,far});
+        await page.locator('#presentationFit').click();
+        await checkCueVisible(page,'highlight');
+        await page.locator('#presentationStage').dblclick({position:{x:140,y:180}});
+        await checkCueVisible(page,'highlight');
         // Loading in a hidden surface defers panning until ResizeObserver sees its viewport.
         await page.evaluate(async({svg,box})=>{
           document.querySelector('#media').hidden=true;

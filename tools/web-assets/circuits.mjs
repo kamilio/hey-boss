@@ -49,8 +49,8 @@ function mount(root,source,options){
     if(!svg)return;
     const initial=zoom===undefined;
     const box=svg.getBoundingClientRect(),view=stage.getBoundingClientRect();
-    const x=(view.left+stage.clientWidth/2-box.left)/box.width;
-    const y=(view.top+stage.clientHeight/2-box.top)/box.height;
+    const x=(view.left+view.width/2-box.left)/box.width;
+    const y=(view.top+view.height/2-box.top)/box.height;
     zoom=scale;
     section.classList.toggle('expanded',scale>0);
     stage.style.setProperty('--drawing-width',svg.viewBox.baseVal.width*scale+'px');
@@ -115,8 +115,8 @@ function mount(root,source,options){
       const mark=stage.querySelector('[data-circuit-mark="'+changed+'"]');
       if(!mark)return;
       const box=mark.getBoundingClientRect(),view=stage.getBoundingClientRect();
-      if(box.left<view.left||box.right>view.left+stage.clientWidth)stage.scrollLeft+=(box.left+box.right)/2-view.left-stage.clientWidth/2;
-      if(box.top<view.top||box.bottom>view.top+stage.clientHeight)stage.scrollTop+=(box.top+box.bottom)/2-view.top-stage.clientHeight/2;
+      if(box.left<view.left||box.right>view.right)stage.scrollLeft+=((box.left+box.right)/2-view.left)*stage.clientWidth/view.width-stage.clientWidth/2;
+      if(box.top<view.top||box.bottom>view.bottom)stage.scrollTop+=((box.top+box.bottom)/2-view.top)*stage.clientHeight/view.height-stage.clientHeight/2;
     },
     targets(){return Array.from(stage.querySelectorAll('[data-element]'),element=>({
       component:Number(element.dataset.element),
@@ -130,7 +130,7 @@ function mount(root,source,options){
   shadow.querySelector('[data-fit]').onclick=()=>setZoom(0);
   function stepZoom(factor){
     const svg=stage.querySelector('svg[role=img]');
-    if(svg)setZoom(Math.min(8,Math.max(.01,svg.getScreenCTM().a*factor)));
+    if(svg)setZoom(Math.min(8,Math.max(.01,svg.getCTM().a*factor)));
   }
   shadow.querySelector('[data-in]').onclick=()=>stepZoom(1.25);
   shadow.querySelector('[data-out]').onclick=()=>stepZoom(.8);
