@@ -828,7 +828,7 @@ private struct VoiceIndicator: View {
                         else { ProgressView().tint(ConversationColors.text) }
                     }.frame(width: 20, height: 24).foregroundStyle(ConversationColors.text)
                 }
-            }.font(.callout).padding(.horizontal, 16).frame(height: 48)
+            }.font(.callout).dynamicTypeSize(.medium).padding(.horizontal, 16).frame(height: 48)
                 .background(ConversationColors.surface, in: Capsule())
                 .overlay(Capsule().strokeBorder(ConversationColors.line, lineWidth: 0.5))
                 .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityIdentifier("voiceTitle")
