@@ -196,9 +196,8 @@ struct ConversationView: View {
                             }
                                 .disabled(store.busy || store.voiceOn || store.voiceStarting)
                         }
-                    Text("Open the pairing link from your Mac on this iPhone, or paste it below. Stay on the same Wi-Fi while pairing.")
+                    Text("Open the pairing link from your Mac, or paste it below. Use the same Wi-Fi.")
                         .font(.footnote).foregroundStyle(ConversationColors.muted).padding(.bottom, 20)
-                    Text("Pairing link or code").font(.footnote.weight(.semibold)).padding(.bottom, 8)
                     SecureField("Pairing link or code", text: $profile, prompt: Text("Paste link or 8-character code").foregroundStyle(ConversationColors.muted))
                         .font(.system(size: messageSize)).autocorrectionDisabled().textInputAutocapitalization(.never)
                         .focused($profileFocused)
@@ -207,9 +206,6 @@ struct ConversationView: View {
                         .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
                         .accessibilityIdentifier("connectionProfile")
                     if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
-                    if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
-                        Text("Build \(build)").font(.caption).foregroundStyle(ConversationColors.muted).padding(.top, 16)
-                    }
                 }.padding(20).frame(maxWidth: 400)
                     .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
                     .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
@@ -288,7 +284,6 @@ struct ConversationView: View {
                             VStack(spacing: 12) {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
                                 Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: titleSize, weight: .semibold))
-                                if let hint = store.snapshot?.hint, !hint.isEmpty { Text(hint).font(.footnote).foregroundStyle(ConversationColors.muted) }
                             }.multilineTextAlignment(.center).frame(maxWidth: .infinity).frame(minHeight: max(0, geometry.size.height - 24))
                         }
                         if let activity = tools[store.snapshot?.start ?? 0] {
