@@ -7508,6 +7508,8 @@ func auditConversation(_ root: String) {
     let embedded = deck.subviews.compactMap { $0 as? ConversationMediaView }.first!
     await checkStyle(await web(embedded))
     let svg = "document.querySelector('#circuit').shadowRoot.querySelector('svg').outerHTML"
+    for _ in 0..<100 where !ui.window.occlusionState.contains(.visible) { try! await Task.sleep(for:.milliseconds(30)) }
+    precondition(ui.window.occlusionState.contains(.visible), "Circuit audit window must be visible before checking animation")
     let first = try! await view.evaluateJavaScript(svg) as! String
     try! await Task.sleep(for: .milliseconds(250))
     let animated = try! await view.evaluateJavaScript(svg) as! String
@@ -7539,6 +7541,14 @@ func auditConversation(_ root: String) {
     await checkStyle(restored)
     let restoredSource = try! await restored.evaluateJavaScript("document.querySelector('#circuit').shadowRoot.querySelector('pre').textContent") as? String
     precondition(restoredSource == source, "Reopened chat restores the original source")
+    let sketch = ConversationMediaView(frame:NSRect(x:0,y:0,width:800,height:400))
+    sketch.displayCircuit(bytes, title:"Gallery Ink", drawingStyle:DrawingStyle(["fontFamily":"Gallery Ink, Chalkboard SE, Bradley Hand, Segoe Print, Comic Sans MS, cursive"]))
+    let sketchView = await web(sketch)
+    let loadedFont = try! await sketchView.evaluateJavaScript("[...document.fonts].some(face=>face.family==='Gallery Ink' && face.status==='loaded')") as? Bool
+    precondition(loadedFont == true, "Native circuit loads bundled Gallery Ink under its content security policy")
+    let sketchSVG = try! await sketchView.evaluateJavaScript("document.querySelector('#circuit').shadowRoot.querySelector('svg').outerHTML") as! String
+    precondition(sketchSVG.contains("Gallery Ink"), "Native circuit renders the sketch font")
+    sketch.clear()
     reopened.window.close(); ui.window.close()
     print("Native circuit animation, pause, phone transport, persistence and rounded window screenshots passed")
 }
@@ -8948,6 +8958,23 @@ func auditSlideNarration(_ path: String) throws {
     precondition(inkPNG != classicPNG && fillPNG != classicPNG, "Slide ink and fill affect native rendering")
     let fontPNG = try await slidePNG(["fontFamily":"Georgia"])
     precondition(fontPNG != classicPNG, "Slide font override reaches native text rendering")
+    precondition(NSFont(name:"Gallery Ink", size:26) == nil, "Classic and custom slides do not register Gallery Ink")
+    let fallbackPNG = try await slidePNG(["fontFamily":"Chalkboard SE, Bradley Hand, Segoe Print, Comic Sans MS, cursive"])
+    let galleryPNG = try await slidePNG(["fontFamily":"Gallery Ink, Chalkboard SE, Bradley Hand, Segoe Print, Comic Sans MS, cursive"])
+    precondition(NSFont(name:"Gallery Ink", size:26)?.familyName == "Gallery Ink", "Sketch slides register bundled Gallery Ink")
+    precondition(galleryPNG != fallbackPNG && galleryPNG != classicPNG, "Sketch slides render Gallery Ink instead of a system fallback")
+    try galleryPNG.write(to:root.appendingPathComponent("gallery-ink.png"))
+    let galleryFont = try Data(contentsOf:URL(fileURLWithPath:"assets/fonts/GalleryInk-Regular.woff2")).base64EncodedString()
+    func svgFontPNG(_ embedded: Bool) async throws -> Data {
+        let font = embedded ? "@font-face{font-family:GalleryAudit;src:url(data:font/woff2;base64,\(galleryFont)) format('woff2')}" : ""
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"200\"><style>\(font)</style><rect width=\"800\" height=\"200\" fill=\"white\"/><text x=\"20\" y=\"120\" font-size=\"80\" font-family=\"GalleryAudit, serif\">Gallery Ink 123</text></svg>"
+        _ = try styled.load(JSONSerialization.data(withJSONObject:["markdown":"![Font](font.svg)", "assets":["font.svg":"data:image/svg+xml;base64," + Data(svg.utf8).base64EncodedString()]]))
+        return try await styled.png()
+    }
+    let fallbackSVG = try await svgFontPNG(false)
+    let gallerySVG = try await svgFontPNG(true)
+    precondition(gallerySVG != fallbackSVG, "Native SVG rasterization loads embedded Gallery Ink")
+    try gallerySVG.write(to:root.appendingPathComponent("gallery-ink-svg.png"))
     let invalidPNG = try await slidePNG(["fontFamily":"</script><script>alert(1)</script>", "ink":"url(https://bad.test)", "fill":12, "paper":"red; color: blue", "strokeWidth":-1])
     precondition(invalidPNG == classicPNG, "Untrusted styles must retain classic appearance")
     let resetPNG = try await slidePNG(nil)
