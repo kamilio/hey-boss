@@ -109,7 +109,7 @@ impl SmartTurn {
             && quiet >= 20 + self.checks * 20
         {
             // Recheck every pause at 400 and 800 ms, including uncertain scores
-            // and short openers. Only longer phrases may end early.
+            // and short openers. Require stronger evidence for short answers.
             let audio = self
                 .frames
                 .iter()
@@ -141,20 +141,25 @@ impl SmartTurn {
                 eprintln!("Smart Turn pause={}ms score={score:.4}", quiet * 20);
             }
         }
-        // Short phrases can score highly even if the speaker resumes after 1.5 s.
-        if speech
-            || self.voiced_frames < 45
-            || !self.first.is_some_and(|p| p >= 0.95)
-            || if old_policy {
-                self.second.is_some_and(|p| p < 0.90)
-            } else {
-                !self.second.is_some_and(|p| p >= 0.90)
-            }
-        {
+        if speech {
             return false;
         }
-        let fast = self.voiced_frames >= 125 && self.second.is_some_and(|p| p >= 0.95);
-        quiet >= if fast { 60 } else { 80 }
+        if old_policy {
+            let fast = self.voiced_frames >= 125 && self.second.is_some_and(|p| p >= 0.95);
+            return self.voiced_frames >= 45
+                && self.first.is_some_and(|p| p >= 0.95)
+                && !self.second.is_some_and(|p| p < 0.90)
+                && quiet >= if fast { 60 } else { 80 };
+        }
+        // Short answers need stronger evidence to protect tentative openers.
+        let (threshold, delay) = if self.voiced_frames < 45 {
+            (0.98, 55)
+        } else {
+            (0.90, 45)
+        };
+        quiet >= delay
+            && self.first.is_some_and(|p| p >= threshold)
+            && self.second.is_some_and(|p| p >= threshold)
     }
 }
 
@@ -255,10 +260,13 @@ mod tests {
     #[test]
     fn stable_confidence_shortens_only_complete_pauses() {
         for (voiced, first, second, endpoint) in [
-            (125, 0.999, 0.995, Some(60)),
-            (124, 0.99, 0.99, Some(80)),
-            (125, 0.96, 0.98, Some(60)),
-            (125, 0.98, 0.94, Some(80)),
+            (125, 0.999, 0.995, Some(45)),
+            (124, 0.99, 0.99, Some(45)),
+            (125, 0.96, 0.98, Some(45)),
+            (125, 0.98, 0.94, Some(45)),
+            (100, 0.9200, 0.9381, Some(45)),
+            (20, 0.9880, 0.9889, Some(55)),
+            (20, 0.92, 0.99, None),
             (125, 0.999, 0.80, None),
             (125, 0.80, 0.999, None),
         ] {
@@ -300,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn short_openers_are_classified_but_never_end_early() {
+    fn short_openers_need_two_strong_votes() {
         let (mut detector, requests, results) = detector();
         for _ in 0..44 {
             detector.push([0; 320], true, 0);
@@ -308,7 +316,7 @@ mod tests {
         for quiet in 1..125 {
             assert!(!detector.push([0; 320], false, quiet));
             if let Ok((generation, _)) = requests.try_recv() {
-                results.send((generation, 1.0)).unwrap();
+                results.send((generation, 0.95)).unwrap();
             }
         }
         assert_eq!(detector.checks, 2);
