@@ -26,6 +26,7 @@
 #presentationSlides .slide-content > :is(h1,h2,h3):first-child::before { content: ""; display: block; width: 42px; height: 4px; border-radius: 2px; margin-bottom: 20px; background: var(--slide-ink, #4f46ce) }
 #presentationSlides .slide-content > h1:only-child { font-size: 64px; line-height: 1.05; letter-spacing: -.04em }
 #presentationSlides h1, #presentationSlides h2, #presentationSlides h3, #presentationSlides h4, #presentationSlides h5, #presentationSlides h6 { font-weight: 700; line-height: 1.15; letter-spacing: -.025em; margin: 0 0 24px }
+#presentationSlides.slide-custom-font .slide-content :is(h1,h2,h3,h4,h5,h6) { line-height: 1.25; letter-spacing: normal }
 #presentationSlides h1 { font-size: 44px }
 #presentationSlides h2 { font-size: 36px }
 #presentationSlides h3 { font-size: 30px }

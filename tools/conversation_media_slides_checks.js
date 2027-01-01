@@ -54,12 +54,16 @@ const server=http.createServer((req,res)=>{
         });
         await page.evaluate(slides=>media.show({kind:'Slides',id:'classic-style'},{slides}),encode(styled));
         const classic=await slideAppearance();
+        const headingTypography=()=>page.locator('.slide-content h1').evaluate(element=>{const style=getComputedStyle(element);return {lineHeight:style.lineHeight,spacing:style.letterSpacing};});
+        const classicHeading=await headingTypography();
         assert.equal(classic.ink,'rgb(23, 34, 57)');assert.equal(classic.paper,'rgb(250, 249, 245)');
         assert.equal(classic.fill,'rgb(238, 237, 243)');assert.equal(classic.quote,'rgb(78, 88, 112)');
         assert.equal(classic.border,'3px');assert.equal(classic.accent,'rgb(79, 70, 206)');
         await page.evaluate(slides=>media.show({kind:'Slides',id:'custom-style'},{slides}),encode({...styled,drawingStyle}));
         assert.deepEqual(await slideAppearance(),{font:'Georgia, serif',ink:'rgb(32, 60, 88)',paper:'rgb(255, 249, 232)',fill:'rgb(237, 245, 255)',quote:'rgb(32, 60, 88)',border:'4px',accent:'rgb(32, 60, 88)',image:payload.assets['diagram.svg']});
+        assert.deepEqual(await headingTypography(),{lineHeight:'55px',spacing:'normal'});
         await page.evaluate(slides=>media.show({kind:'Slides',id:'partial-style'},{slides}),encode({...styled,drawingStyle:{paper:'#ffffff'}}));
+        assert.deepEqual(await headingTypography(),classicHeading,'Color-only styles retain classic typography');
         assert.deepEqual(await slideAppearance(),{...classic,paper:'rgb(255, 255, 255)'},'Unspecified style fields retain classic values');
         for(const invalid of [null,'bad',{fontFamily:'serif; color:red',ink:'url(https://remote.invalid/ink)',paper:'var(--bad)',fill:'red',strokeWidth:-1},{fontFamily:'"Georgia"',ink:'#123',fill:[],paper:{},strokeWidth:'4'}]) {
           await page.evaluate(slides=>media.show({kind:'Slides',id:'invalid-style'},{slides}),encode({...styled,drawingStyle:invalid}));
@@ -67,6 +71,23 @@ const server=http.createServer((req,res)=>{
         }
         await page.evaluate(slides=>media.show({kind:'Slides',id:'reset-style'},{slides}),encode(styled));
         assert.deepEqual(await slideAppearance(),classic,'Style must not leak to the next deck');
+        assert.deepEqual(await headingTypography(),classicHeading,'Custom typography must not leak to the next deck');
+        // Custom-font decks must fit wide tables as well as tall text, including after reflow.
+        const columns=Array.from({length:24},(_,i)=>'Column '+i);
+        const typography={drawingStyle,markdown:'# Café 世界 👩🏽‍💻 — typography\n\n'+[columns,columns.map(()=> '---'),columns.map(()=> 'Wrapped bounds')].map(row=>'| '+row.join(' | ')+' |').join('\n')};
+        for(const [width,height] of [[1200,800],[390,844],[844,390]]) {
+          await page.setViewportSize({width,height});
+          await page.evaluate(slides=>media.show({kind:'Slides',id:'font-bounds'},{slides}),encode(typography));
+          await page.evaluate(()=>media.setActive(true));
+          assert.equal(await page.evaluate(()=>{
+            const canvas=document.querySelector('.slide-canvas').getBoundingClientRect();
+            return [...document.querySelectorAll('.slide-content h1,.slide-content td,.slide-content th')].every(element=>{
+              const bounds=element.getBoundingClientRect();
+              return bounds.left>=canvas.left-1 && bounds.right<=canvas.right+1 && bounds.top>=canvas.top-1 && bounds.bottom<=canvas.bottom+1;
+            });
+          }),true,'Custom-font text and table bounds must remain inside the slide');
+        }
+        await page.setViewportSize({width:1200,height:800});
         // An offscreen WKWebView must resolve without animation frames or image loads.
         const snapshot=await page.evaluate(async slides=>{
           const requestAnimationFrame=window.requestAnimationFrame;

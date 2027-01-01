@@ -62,7 +62,14 @@ window.HeyBossMedia = {
         const scale=Math.min(w/width,h/height);
         deck.canvas.style.transform=`translate(-50%, -50%) scale(${Math.max(0,scale)})`;
         const content=deck.pages[deck.index-1]?.firstElementChild;
-        if(content)content.style.transform=`translateY(-50%) scale(${Math.min(1,(height-84)/(content.offsetHeight || height))})`;
+        if(content) {
+          if(deck.host.classList.contains('slide-custom-font')) {
+            // Measure wrapped content in both directions; wide tables can exceed the text column.
+            const overflow=Math.max(0,content.scrollWidth-content.offsetWidth);
+            const fit=Math.min(1,(height-84)/(Math.max(content.offsetHeight,content.scrollHeight) || height),content.offsetWidth/(content.scrollWidth || 1));
+            content.style.transform=`translateY(-50%) scale(${fit}) translateX(${-overflow/2}px)`;
+          } else content.style.transform=`translateY(-50%) scale(${Math.min(1,(height-84)/(content.offsetHeight || height))})`;
+        }
         layoutCues();return;
       }
       if(circuit){layoutCues();return;}
@@ -245,7 +252,9 @@ window.HeyBossMedia = {
       if(drawingStyle && typeof drawingStyle==='object' && !Array.isArray(drawingStyle)) {
         for(const key of ['ink','fill','paper'])if(typeof drawingStyle[key]==='string' && /^#[\da-f]{6}$/i.test(drawingStyle[key]))host.style.setProperty('--slide-'+key,drawingStyle[key]);
         const font=drawingStyle.fontFamily;
-        if(typeof font==='string' && font.length<=256 && /^[a-z\d ,\-]+$/i.test(font) && CSS.supports('font-family',font))host.style.setProperty('--slide-font',font);
+        if(typeof font==='string' && font.length<=256 && /^[a-z\d ,\-]+$/i.test(font) && CSS.supports('font-family',font)) {
+          host.style.setProperty('--slide-font',font);host.classList.add('slide-custom-font');
+        }
         if(Number.isFinite(drawingStyle.strokeWidth) && drawingStyle.strokeWidth>=0 && drawingStyle.strokeWidth<=100)host.style.setProperty('--slide-stroke',drawingStyle.strokeWidth+'px');
       }
       host.innerHTML='<div class="slide-viewport"><div class="slide-canvas"></div></div><nav class="slide-navigation" aria-label="Slide navigation"><button type="button" aria-label="Previous slide">‹</button><span role="status" aria-live="polite"></span><button type="button" aria-label="Next slide">›</button></nav>';
