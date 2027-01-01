@@ -10,7 +10,7 @@ final class MediaTests: XCTestCase {
         XCTAssertEqual(custom.font(size: 26), .custom("ArialMT", fixedSize: 26).weight(.regular))
         XCTAssertNil(UIFont(name: "GalleryInk-Regular", size: 26))
 
-        let deck = try JSONDecoder().decode(ConversationSlideDeck.self, from: Data(#"{"markdown":"# Sketch","drawingStyle":{"fontFamily":"Gallery Ink, Chalkboard SE, Bradley Hand, Segoe Print, Comic Sans MS, cursive"}}"#.utf8))
+        let deck = try JSONDecoder().decode(ConversationSlideDeck.self, from: Data(##"{"markdown":"# Sketch","drawingStyle":{"fontFamily":"Gallery Ink, Chalkboard SE, Bradley Hand, Segoe Print, Comic Sans MS, cursive"}}"##.utf8))
         let sketch = try XCTUnwrap(deck.drawingStyle)
         XCTAssertEqual(sketch.font(size: 26), .custom("GalleryInk-Regular", fixedSize: 26).weight(.regular))
         let face = try XCTUnwrap(UIFont(name: "GalleryInk-Regular", size: 26))
