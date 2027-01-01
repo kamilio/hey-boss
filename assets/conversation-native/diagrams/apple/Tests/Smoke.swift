@@ -33,7 +33,39 @@ struct Smoke {
         try expectError { try ConversationDiagrams.graphviz("digraph {") }
         try expectError { try ConversationDiagrams.mermaid("") }
         try expectError { try ConversationDiagrams.graphviz("") }
-        print("Swift Mermaid and Graphviz SVG/error smoke tests passed")
+        let source = "flowchart LR; A[Cache] --> B[Preview]"
+        let dot = "digraph { A [label=Cache]; A -> B }"
+        let defaultMermaid = try ConversationDiagrams.mermaid(source)
+        let classicMermaid = try ConversationDiagrams.mermaid(source, drawingStyle: .classic)
+        let defaultGraphviz = try ConversationDiagrams.graphviz(dot)
+        let classicGraphviz = try ConversationDiagrams.graphviz(dot, drawingStyle: .classic)
+        precondition(defaultMermaid == classicMermaid)
+        precondition(defaultGraphviz == classicGraphviz)
+        try checkStyles { try ConversationDiagrams.mermaid(source, drawingStyle: $0) }
+        try checkStyles { try ConversationDiagrams.graphviz(dot, drawingStyle: $0) }
+        let authored = try ConversationDiagrams.graphviz("digraph { A [fillcolor=gold]; A -> B }", drawingStyle: .sketch)
+        precondition(String(decoding: authored, as: UTF8.self).contains("fill=\"gold\""))
+        try expectError { try ConversationDiagrams.mermaid(source, drawingStyle: .init(strokeWidth: .infinity)) }
+        print("Swift Mermaid and Graphviz SVG/style/error smoke tests passed")
+    }
+
+    private static func checkStyles(_ render: (ConversationDiagrams.DrawingStyle) throws -> Data) throws {
+        let classic = try render(.classic)
+        let empty = try render(.init())
+        precondition(classic == empty)
+        let sketch = try render(.sketch)
+        precondition(sketch != classic)
+        let repeated = try render(.sketch)
+        precondition(sketch == repeated, "Sketch seed must be deterministic")
+        let sketchText = String(decoding: sketch, as: UTF8.self)
+        precondition(sketchText.contains("Chalkboard SE"))
+        precondition(sketchText.contains("#20232b"))
+        precondition(XMLParser(data: sketch).parse())
+        let custom = try render(.init(fontFamily: "Custom & <Font>", ink: "#123456", strokeWidth: 3, seed: 19))
+        precondition(XMLParser(data: custom).parse(), "Style text must remain escaped")
+        precondition(String(decoding: custom, as: UTF8.self).contains("#123456"))
+        precondition(ConversationDiagrams.DrawingStyle.classic.fontFamily == nil)
+        precondition(ConversationDiagrams.DrawingStyle.sketch.seed == 7)
     }
 
     private static func expectError(_ render: () throws -> Data) throws {
