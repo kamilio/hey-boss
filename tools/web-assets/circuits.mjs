@@ -1,3 +1,4 @@
+import {galleryInkWoff2} from 'gallery-ink';
 import {mountCircuit} from 'circuit-runtime';
 import {createDrawingStyle,defaultStyle} from "diagram-style";
 
@@ -24,7 +25,15 @@ document.addEventListener('visibilitychange',()=>{for(const preview of previews.
 dark.addEventListener('change',()=>{for(const preview of previews.values())preview.render();});
 
 function mount(root,source,options){
-  const drawingStyle=options ? createDrawingStyle(options) : defaultStyle;
+  const drawing=options ? createDrawingStyle(options) : defaultStyle;
+  const gallery=drawing.fontFamily?.split(',').some(name=>name.trim().toLowerCase()==='gallery ink');
+  if(gallery && ![...document.fonts].some(face=>face.family==='Gallery Ink')){
+    const face=new FontFace('Gallery Ink',Uint8Array.from(atob(galleryInkWoff2),c=>c.charCodeAt(0)));
+    document.fonts.add(face);
+    face.load().catch(()=>document.fonts.delete(face));
+  }
+  // Live frames share the document font rather than copying it into every SVG.
+  const drawingStyle=gallery ? {styleSvg:svg=>drawing.styleSvg(svg,{embedFont:false})} : drawing;
   previews.get(root)?.dispose();
   const shadow=root.shadowRoot || root.attachShadow({mode:'open'});
   shadow.adoptedStyleSheets=[style];

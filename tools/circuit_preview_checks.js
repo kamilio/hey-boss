@@ -107,6 +107,13 @@ const server=http.createServer((req,res)=>{
         const svg=await sketch.evaluate(el=>el.outerHTML);
         for(const token of ['Georgia','#123456','#ffeedd','#abcdef',' Q ','data-element='])assert(svg.includes(token),colorScheme+' '+token);
       }
+      await page.evaluate(source=>{
+        const host=document.querySelector('#sketch-circuit');
+        window.sketchPreview=HeyBossCircuits.mount(host,source,{fontFamily:'Gallery Ink, Chalkboard SE, cursive'});
+      },source);
+      await page.waitForFunction(()=>[...document.fonts].some(f=>f.family.includes('Gallery Ink')&&f.status==='loaded'),null,{timeout:5000});
+      assert.equal(await sketch.evaluate(el=>el.outerHTML.includes('data:font')),false,'No embedded font on live frames');
+      assert.match(await page.evaluate(()=>getComputedStyle(document.querySelector('#sketch-circuit').shadowRoot.querySelector('svg[role=img] text')).fontFamily),/Gallery Ink/);
       await page.evaluate(()=>{sketchPreview.dispose();document.querySelector('#sketch-circuit').remove();});
       const pan=page.locator('#pan-circuit');await pan.getByRole('button',{name:'Actual size',exact:true}).click();
       const panResult=await page.evaluate(()=>{
