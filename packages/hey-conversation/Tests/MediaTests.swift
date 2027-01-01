@@ -3,6 +3,14 @@ import SwiftUI
 @testable import HeyConversation
 
 final class MediaTests: XCTestCase {
+    func testDrawingStyleResolvesNativeFontFaces() throws {
+        let cursive = try JSONDecoder().decode(ConversationDrawingStyle.self, from: Data(#"{"fontFamily":"MissingFont, cursive"}"#.utf8))
+        XCTAssertNotNil(UIFont(name: "ChalkboardSE-Regular", size: 26))
+        XCTAssertEqual(cursive.font(size: 26), .custom("ChalkboardSE-Regular", fixedSize: 26).weight(.regular))
+        let family = try JSONDecoder().decode(ConversationDrawingStyle.self, from: Data(#"{"fontFamily":"Chalkboard SE, cursive"}"#.utf8))
+        XCTAssertEqual(family.font(size: 36, weight: .bold), .custom("ChalkboardSE-Regular", fixedSize: 36).weight(.bold))
+    }
+
     func testDrawingStyleKeepsLegacyVisualsAndSlideDefaults() throws {
         let visual = try JSONDecoder().decode(ConversationVisual.self, from: Data(##"{"id":"old","at":0,"title":"Legacy","kind":"Falstad"}"##.utf8))
         XCTAssertNil(visual.drawingStyle)

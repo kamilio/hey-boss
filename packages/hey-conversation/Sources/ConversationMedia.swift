@@ -65,10 +65,14 @@ struct ConversationDrawingStyle: Decodable, Equatable {
             case "system-ui", "sans-serif": return .system(size: size, weight: weight)
             case "serif": return .system(size: size, weight: weight, design: .serif)
             case "monospace": return .system(size: size, weight: weight, design: .monospaced)
-            case "cursive": return .custom("Chalkboard SE", fixedSize: size).weight(weight)
+            case "cursive": return .custom("ChalkboardSE-Regular", fixedSize: size).weight(weight)
             default:
-                if UIFont(name: name, size: size) != nil || !UIFont.fontNames(forFamilyName: name).isEmpty {
-                    return .custom(name, fixedSize: size).weight(weight)
+                if !UIFont.fontNames(forFamilyName: name).isEmpty {
+                    let font = UIFont(descriptor: UIFontDescriptor().withFamily(name), size: size)
+                    return .custom(font.fontName, fixedSize: size).weight(weight)
+                }
+                if let font = UIFont(name: name, size: size) {
+                    return .custom(font.fontName, fixedSize: size).weight(weight)
                 }
             }
         }
