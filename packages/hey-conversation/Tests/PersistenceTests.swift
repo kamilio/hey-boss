@@ -6,6 +6,137 @@ final class PersistenceTests: XCTestCase {
     private var previousCache: Data?
     private var previousCredential: Data?
 
+    @MainActor func testExistingPairingLearnsVPNAtHomeAndColdLaunchesAway() async throws {
+        _ = try await fixture(["reset": true, "upgradeVPN": true])
+        let old = try Connection.profile(await fixtureProfile())
+        try old.save()
+        var cache = SavedConversation()
+        cache.origin = old.storageID
+        cache.chat = "11111111-1111-4111-8111-111111111111"
+        cache.drafts[cache.chat!] = "Keep this draft through the VPN update."
+        try cache.save()
+        let store = ConversationStore()
+        await store.refresh()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while store.transport?.connection.remote?.vpn == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(store.transport?.connection.remote?.vpn)
+        let updated = try XCTUnwrap(Connection.load())
+        XCTAssertNotNil(updated.remote?.vpn)
+        XCTAssertEqual(updated.storageID, old.storageID)
+        XCTAssertEqual(updated.privateKey, old.privateKey)
+        XCTAssertEqual(updated.remote?.token, old.remote?.token)
+        store.foreground(false); store.transport?.close(); store.connected = true
+        _ = try await fixture(["localDown": true, "bridgeDown": true])
+        let relaunched = ConversationStore()
+        defer { relaunched.foreground(false); relaunched.transport?.close(); relaunched.connected = true }
+        XCTAssertEqual(relaunched.draft, "Keep this draft through the VPN update.")
+        await relaunched.refresh()
+        XCTAssertTrue(relaunched.connected, relaunched.connectionNotice)
+        XCTAssertEqual(relaunched.transport?.route, "Private tunnel")
+        XCTAssertEqual(relaunched.saved.chat, cache.chat)
+        XCTAssertEqual(relaunched.draft, "Keep this draft through the VPN update.")
+        _ = try await fixture(["reset": true])
+    }
+
+    private func fixture(_ fields: [String: Bool] = [:]) async throws -> [String: Any] {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject: fields)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    @MainActor func testColdLaunchOutsideLANRestoresConnectionAndCanSend() async throws {
+        for mode in ["localDown", "localHang", "noLocalURL"] {
+            _ = try await fixture(["reset": true, "localDown": mode == "localDown", "localHang": mode == "localHang"])
+            var connection = try Connection.profile(await fixtureProfile())
+            if mode == "noLocalURL" { connection.remote?.local_url = nil }
+            try connection.save()
+            var cache = SavedConversation()
+            cache.origin = connection.storageID
+            cache.chat = "11111111-1111-4111-8111-111111111111"
+            cache.drafts[cache.chat!] = "Draft saved before leaving home."
+            cache.messages = [Message(speaker: "You", text: "Cached before leaving home.")]
+            try cache.save()
+
+            let started = ContinuousClock.now
+            let store = ConversationStore()
+            defer { store.foreground(false); store.transport?.close(); store.connected = true }
+            XCTAssertEqual(store.messages.first?.text, "Cached before leaving home.")
+            XCTAssertEqual(store.draft, "Draft saved before leaving home.")
+            XCTAssertNotNil(store.transport, "A saved profile must load without reaching the LAN: \(mode)")
+            await store.refresh()
+            XCTAssertLessThan(started.duration(to: .now), .seconds(5), "Cold launch must not wait for the home network: \(mode)")
+            XCTAssertTrue(store.connected, "\(mode): \(store.connectionNotice)")
+            XCTAssertEqual(store.transport?.route, "Private tunnel")
+            XCTAssertEqual(store.saved.chat, cache.chat)
+            XCTAssertEqual(store.draft, "Draft saved before leaving home.")
+            await store.history()
+            XCTAssertTrue(store.chats.contains { $0.id == cache.chat })
+            await store.send()
+            let sent = ContinuousClock.now.advanced(by: .seconds(5))
+            while !store.saved.outbox.isEmpty, ContinuousClock.now < sent {
+                await store.refresh()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(store.saved.outbox.isEmpty)
+            XCTAssertEqual(store.messages.filter { $0.text == "Draft saved before leaving home." }.count, 1)
+            let status = try await fixture()
+            XCTAssertEqual(status["sendAttempts"] as? Int, 1)
+            XCTAssertEqual(status["receipts"] as? Int, 1)
+            XCTAssertEqual(status["bridgeOpens"] as? Int, 1, "Startup and first send should share one tunnel.")
+        }
+        _ = try await fixture(["reset": true])
+    }
+
+    @MainActor func testOfflineColdLaunchAutomaticallyRecoversOverTunnelWithoutLosingQueue() async throws {
+        _ = try await fixture(["reset": true, "bridgeDown": true, "vpnDown": true, "localDown": true])
+        let connection = try Connection.profile(await fixtureProfile(udp: true))
+        try connection.save()
+        let chat = "11111111-1111-4111-8111-111111111111"
+        let pending = OutboxMessage(chat: chat, text: "Queued before the app was closed.")
+        var cache = SavedConversation()
+        cache.origin = connection.storageID; cache.chat = chat
+        cache.outbox = [pending]; cache.drafts[chat] = "An unfinished draft."
+        cache.messages = [Message(speaker: "You", text: "Available without a network.")]
+        try cache.save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close(); store.connected = true }
+        store.foreground(true)
+        let failed = ContinuousClock.now.advanced(by: .seconds(8))
+        while !store.connectionInterrupted, ContinuousClock.now < failed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(store.connectionInterrupted)
+        XCTAssertFalse(store.connected)
+        XCTAssertNotNil(store.transport)
+        XCTAssertEqual(store.messages.first?.text, "Available without a network.")
+        XCTAssertEqual(store.saved.outbox.map(\.id), [pending.id])
+        XCTAssertEqual(store.draft, "An unfinished draft.")
+        XCTAssertTrue(store.notice.isEmpty)
+        XCTAssertTrue(store.connectionNotice.isEmpty)
+
+        _ = try await fixture(["vpnDown": false, "lost": true])
+        let recovered = ContinuousClock.now.advanced(by: .seconds(12))
+        while (!store.connected || !store.saved.outbox.isEmpty), ContinuousClock.now < recovered {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(store.connected)
+        XCTAssertFalse(store.connectionInterrupted)
+        XCTAssertEqual(store.transport?.route, "Private tunnel")
+        XCTAssertTrue(store.saved.outbox.isEmpty)
+        XCTAssertEqual(store.saved.chat, chat)
+        XCTAssertEqual(store.draft, "An unfinished draft.")
+        XCTAssertEqual(store.messages.filter { $0.phoneID == pending.id }.count, 1)
+        let status = try await fixture()
+        XCTAssertEqual(status["receipts"] as? Int, 1, "A lost acknowledgement must not duplicate the queued message.")
+        XCTAssertEqual((status["receiptChats"] as? [String: String])?[pending.id], chat)
+        _ = try await fixture(["reset": true])
+    }
+
     override func setUpWithError() throws {
         if FileManager.default.fileExists(atPath: SavedConversation.url.path) {
             previousCache = try Data(contentsOf: SavedConversation.url)

@@ -2,6 +2,35 @@ import XCTest
 @testable import HeyConversation
 
 final class TransportRoutingTests: XCTestCase {
+    @MainActor func testNativeVPNStartsWithoutWebSocketBridgeAndReturnsToLAN() async throws {
+        _ = try await fixture(["reset": true, "localDown": true, "bridgeDown": true])
+        let connection = try Connection.profile(await fixtureProfile(udp: true))
+        let transport = Transport(connection)
+        defer { transport.close() }
+        let state = try await transport.api(["action": "state"])
+        let chat = try XCTUnwrap(state["chat"] as? String)
+        XCTAssertEqual(transport.route, "Private tunnel")
+        let session = UUID().uuidString
+        let voice = try await transport.api(["action": "start", "chat": chat, "session": session])
+        XCTAssertEqual(voice["inputAcknowledged"] as? Bool, true)
+        let pcm = Data(repeating: 17, count: 2048)
+        let reply = try await transport.api(["action": "exchange", "chat": chat, "session": session,
+            "input": 1, "pcm": pcm.base64EncodedString(), "generation": 1, "played": 0, "received": 0])
+        XCTAssertEqual(reply["input"] as? Int, 1)
+        var status = try await fixture(["localDown": false])
+        XCTAssertEqual(status["inputBytes"] as? Int, pcm.count)
+        XCTAssertEqual(status["bridgeOpens"] as? Int, 0, "Native VPN must not depend on the WSS bridge.")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(7))
+        while transport.route != "Wi-Fi", ContinuousClock.now < deadline {
+            _ = try await transport.api(["action": "state", "chat": chat])
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(transport.route, "Wi-Fi")
+        _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
+        status = try await fixture(["reset": true])
+        XCTAssertEqual(status["bridgeOpens"] as? Int, 0)
+    }
+
     @MainActor func testClosingDuringLocalProbeCannotCreateTaskOnInvalidatedSession() async throws {
         _ = try await fixture(["reset": true])
         let connection = try Connection.profile(await fixtureProfile())

@@ -2,6 +2,46 @@ import XCTest
 import UIKit
 
 final class ConversationUITests: XCTestCase {
+    @MainActor func testColdLaunchAwayFromHomeAndOfflineRecovery() throws {
+        continueAfterFailure = false
+        _ = try pairFixture(udp: true)
+        defer { try? control(["reset": true]); app.terminate() }
+        app.terminate()
+        try control(["localHang": true, "bridgeDown": true])
+        app.launch()
+        XCTAssertFalse(app.secureTextFields["connectionProfile"].exists)
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.buttons["startVoice"].exists && self.app.buttons["startVoice"].isEnabled
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 8), .completed)
+        app.buttons["Connection settings"].tap()
+        XCTAssertTrue(app.staticTexts.matching(identifier: "connectionRoute")
+            .matching(NSPredicate(format: "label CONTAINS %@", "Private tunnel")).firstMatch.waitForExistence(timeout: 5))
+        app.buttons["Done"].tap()
+        app.buttons["startVoice"].tap()
+        XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.otherElements.matching(identifier: "voiceTitle")
+            .matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 15))
+        shot("remote-cold-launch-voice")
+        app.buttons["endVoice"].tap()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+
+        try control(["offline": true])
+        let composer = app.descendants(matching: .any).matching(identifier: "message").firstMatch
+        composer.tap(); composer.typeText("Saved while away from home.")
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 5))
+        app.terminate(); app.launch()
+        XCTAssertTrue(app.staticTexts["Saved while away from home."].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.secureTextFields["connectionProfile"].exists)
+        shot("remote-offline-cold-launch")
+        try control(["offline": false, "lost": true])
+        XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForNonExistence(timeout: 20))
+        XCTAssertEqual(app.staticTexts.matching(identifier: "Saved while away from home.").count, 1)
+        shot("remote-cold-launch-recovered")
+    }
+
     @MainActor func testVoiceCaptureControlsDuringPendingStart() throws {
         continueAfterFailure = false
         _ = try pairFixture()
@@ -129,10 +169,10 @@ final class ConversationUITests: XCTestCase {
         URLSession.shared.dataTask(with: request) { _, _, error in XCTAssertNil(error); done.fulfill() }.resume()
         wait(for: [done], timeout: 5)
     }
-    func copiedCommandProfile(copyToSimulator: Bool = false) throws -> String {
+    func copiedCommandProfile(copyToSimulator: Bool = false, udp: Bool = false) throws -> String {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/test-profile")!)
         request.httpMethod = "POST"
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["copiedCommand": true, "copyToSimulator": copyToSimulator])
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["copiedCommand": true, "copyToSimulator": copyToSimulator, "udp": udp])
         let done = expectation(description: "Fixture profile")
         var profile: String?
         URLSession.shared.dataTask(with: request) { data, response, error in
@@ -145,7 +185,7 @@ final class ConversationUITests: XCTestCase {
         wait(for: [done], timeout: 60)
         return try XCTUnwrap(profile)
     }
-    @MainActor func pairFixture() throws -> String {
+    @MainActor func pairFixture(udp: Bool = false) throws -> String {
         try control(["reset": true, "silentPlayback": true])
         app.launch()
         // A previous run may have retained its Keychain connection.
@@ -159,7 +199,7 @@ final class ConversationUITests: XCTestCase {
         shot("01-welcome")
         app.staticTexts["pairingTitle"].press(forDuration: 1)
         app.buttons["copyPairingCommand"].tap()
-        let connectionProfile = try copiedCommandProfile(copyToSimulator: true)
+        let connectionProfile = try copiedCommandProfile(copyToSimulator: true, udp: udp)
         let field = app.secureTextFields["connectionProfile"]
         field.tap()
         let keyboardReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in

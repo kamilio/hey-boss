@@ -20,6 +20,14 @@ pub(super) struct Config {
     #[serde(default = "interface")]
     interface: String,
     backend_address: Ipv4Addr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vpn: Option<Vpn>,
+}
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Vpn {
+    interface: String,
+    endpoint: String,
 }
 fn interface() -> String {
     "wg0".into()
@@ -27,6 +35,30 @@ fn interface() -> String {
 impl Config {
     pub(super) fn read(path: &Path) -> io::Result<Self> {
         let config: Self = serde_json::from_slice(&fs::read(path)?)?;
+        if let Some(vpn) = &config.vpn {
+            let endpoint = reqwest::Url::parse(&vpn.endpoint).map_err(io::Error::other)?;
+            if endpoint.scheme() != "udp"
+                || endpoint.host_str().is_none()
+                || endpoint.port().is_none_or(|port| port == 0)
+                || !endpoint.username().is_empty()
+                || endpoint.password().is_some()
+                || !endpoint.path().is_empty()
+                || endpoint.query().is_some()
+                || endpoint.fragment().is_some()
+                || vpn.endpoint.chars().any(char::is_whitespace)
+                || vpn.interface.is_empty()
+                || vpn.interface.len() > 15
+                || vpn.interface == config.interface
+                || !vpn
+                    .interface
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            {
+                return Err(io::Error::other(
+                    "Use a separate WireGuard interface and udp://host:port for the native VPN",
+                ));
+            }
+        }
         let url = reqwest::Url::parse(&config.bridge_url).map_err(io::Error::other)?;
         if let Some(host) = url.host_str() {
             let public = match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
@@ -136,24 +168,20 @@ impl Config {
         }
         String::from_utf8(bytes).map_err(io::Error::other)
     }
-    fn snapshot(&self) -> io::Result<Router> {
-        Router::parse(&self.ssh(&format!("set -e\nwg show {} public-key\nip -o -4 addr show dev {}\nprintf '\\nPEERS\\n'\nwg show {} allowed-ips\n", self.interface, self.interface, self.interface))?)
+    fn snapshot(&self, interface: &str) -> io::Result<Router> {
+        Router::parse(&self.ssh(&format!("set -e\nwg show {interface} public-key\nip -o -4 addr show dev {interface}\nprintf '\\nPEERS\\n'\nwg show {interface} allowed-ips\n"))?)
     }
-    fn add(&self, key: &str, address: Ipv4Addr) -> io::Result<()> {
+    fn add(&self, interface: &str, key: &str, address: Ipv4Addr) -> io::Result<()> {
         valid_key(key)?;
         self.ssh(&format!(
-            "wg set {} peer '{}' allowed-ips {address}/32\n",
-            self.interface, key
+            "wg set {interface} peer '{key}' allowed-ips {address}/32\n"
         ))
         .map(|_| ())
     }
-    fn remove(&self, key: &str) -> io::Result<()> {
+    fn remove(&self, interface: &str, key: &str) -> io::Result<()> {
         valid_key(key)?;
-        self.ssh(&format!(
-            "wg set {} peer '{}' remove\n",
-            self.interface, key
-        ))
-        .map(|_| ())
+        self.ssh(&format!("wg set {interface} peer '{key}' remove\n"))
+            .map(|_| ())
     }
 }
 pub(super) fn valid_key(key: &str) -> io::Result<()> {
@@ -278,6 +306,7 @@ impl Enrollment {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let db = rusqlite::Connection::open(path).map_err(io::Error::other)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS devices (public_key TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE, token TEXT NOT NULL UNIQUE)").map_err(io::Error::other)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS vpn_devices (public_key TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE)").map_err(io::Error::other)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS app_pairing (id INTEGER PRIMARY KEY CHECK(id=1), hash BLOB, expires INTEGER NOT NULL, window INTEGER NOT NULL, attempts INTEGER NOT NULL)").map_err(io::Error::other)?;
         let ca_certificate = if web.join("https").try_exists()? {
             None
@@ -384,7 +413,27 @@ impl Enrollment {
         Ok(file)
     }
     pub(super) fn revoke(&self, key: &str) -> io::Result<()> {
-        self.revoke_with(key, || self.config.remove(key))
+        self.revoke_with(key, || {
+            let bridge = self.config.remove(&self.config.interface, key);
+            let native: bool = self
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM vpn_devices WHERE public_key=?1)",
+                    [key],
+                    |row| row.get(0),
+                )
+                .map_err(io::Error::other)?;
+            let vpn = self
+                .config
+                .vpn
+                .as_ref()
+                .filter(|_| native)
+                .map(|vpn| self.config.remove(&vpn.interface, key))
+                .transpose();
+            bridge.and(vpn.map(|_| ()))
+        })
     }
     fn revoke_with(&self, key: &str, remove: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         valid_key(key)?;
@@ -431,8 +480,89 @@ impl Enrollment {
     pub(super) fn enroll(&self, key: &str) -> io::Result<Value> {
         valid_key(key)?;
         let _provisioning = self.lock()?;
-        let router = self.config.snapshot()?;
-        self.enroll_with(key, &router, |key, address| self.config.add(key, address))
+        let router = self.config.snapshot(&self.config.interface)?;
+        self.enroll_with(key, &router, |key, address| {
+            self.config.add(&self.config.interface, key, address)
+        })
+    }
+    pub(super) fn enroll_native(&self, key: &str) -> io::Result<Value> {
+        let profile = self.enroll(key)?;
+        let Some(vpn) = &self.config.vpn else {
+            return Ok(profile);
+        };
+        let _provisioning = self.lock()?;
+        let router = self.config.snapshot(&vpn.interface)?;
+        self.native_profile_with(profile, &router, |key, address| {
+            self.config.add(&vpn.interface, key, address)
+        })
+    }
+    fn native_profile_with(
+        &self,
+        mut profile: Value,
+        router: &Router,
+        add: impl FnOnce(&str, Ipv4Addr) -> io::Result<()>,
+    ) -> io::Result<Value> {
+        use rusqlite::OptionalExtension;
+        let vpn = self
+            .config
+            .vpn
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Native VPN is not configured"))?;
+        let key = profile["public_key"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("Missing device key"))?;
+        if !self.owns(profile["token"].as_str().unwrap_or(""), key) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "This device has been revoked",
+            ));
+        }
+        let db = self.db.lock().unwrap();
+        let saved: Option<String> = db
+            .query_row(
+                "SELECT address FROM vpn_devices WHERE public_key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        let address = if let Some(saved) = saved {
+            saved.parse().map_err(io::Error::other)?
+        } else {
+            if router.peers.iter().any(|(peer, _)| peer == key) {
+                return Err(io::Error::other(
+                    "This WireGuard key is already managed outside Conversations",
+                ));
+            }
+            let start = u32::from(router.address) & (u32::MAX << (32 - router.prefix));
+            let end = start | (u32::MAX >> router.prefix);
+            let address = (start + 1..end)
+                .map(Ipv4Addr::from)
+                .find(|address| {
+                    router.available(*address, key)
+                        && !db
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM vpn_devices WHERE address=?1)",
+                                [address.to_string()],
+                                |row| row.get::<_, bool>(0),
+                            )
+                            .unwrap_or(true)
+                })
+                .ok_or_else(|| io::Error::other("WireGuard subnet has no free phone addresses"))?;
+            db.execute(
+                "INSERT INTO vpn_devices VALUES (?1,?2)",
+                [key, &address.to_string()],
+            )
+            .map_err(io::Error::other)?;
+            address
+        };
+        router.check(address, key)?;
+        drop(db);
+        if !router.peers.iter().any(|(peer, _)| peer == key) {
+            add(key, address)?;
+        }
+        profile["vpn"] = json!({"endpoint":vpn.endpoint,"router_public_key":router.public_key,"tunnel_address":address});
+        Ok(profile)
     }
     fn enroll_with(
         &self,
@@ -529,30 +659,48 @@ impl Enrollment {
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)?;
         drop(statement);
-        drop(db);
-        if devices.is_empty() {
-            return Ok(());
+        let mut interfaces = vec![(self.config.interface.as_str(), devices)];
+        if let Some(vpn) = &self.config.vpn {
+            let mut statement = db.prepare("SELECT d.public_key, v.address, d.token FROM devices d JOIN vpn_devices v USING(public_key)").map_err(io::Error::other)?;
+            let devices = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(io::Error::other)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?;
+            interfaces.push((vpn.interface.as_str(), devices));
         }
-        let router = self.config.snapshot()?;
+        drop(db);
         let mut failures = Vec::new();
-        for (key, address, token) in devices {
-            let result = (|| {
-                if token.starts_with("revoked:") {
-                    return if router.peers.iter().any(|(peer, _)| peer == &key) {
-                        self.config.remove(&key)
-                    } else {
-                        Ok(())
-                    };
+        for (interface, devices) in interfaces {
+            if devices.is_empty() {
+                continue;
+            }
+            let router = self.config.snapshot(interface)?;
+            for (key, address, token) in devices {
+                let result = (|| {
+                    if token.starts_with("revoked:") {
+                        return if router.peers.iter().any(|(peer, _)| peer == &key) {
+                            self.config.remove(interface, &key)
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    let address = address.parse().map_err(io::Error::other)?;
+                    router.check(address, &key)?;
+                    if !router.peers.iter().any(|(peer, _)| peer == &key) {
+                        self.config.add(interface, &key, address)?;
+                    }
+                    Ok::<_, io::Error>(())
+                })();
+                if let Err(error) = result {
+                    failures.push(format!("{address}: {error}"));
                 }
-                let address = address.parse().map_err(io::Error::other)?;
-                router.check(address, &key)?;
-                if !router.peers.iter().any(|(peer, _)| peer == &key) {
-                    self.config.add(&key, address)?;
-                }
-                Ok::<_, io::Error>(())
-            })();
-            if let Err(error) = result {
-                failures.push(format!("{address}: {error}"));
             }
         }
         if failures.is_empty() {
@@ -584,6 +732,127 @@ mod tests {
             key(1)
         ))
         .unwrap()
+    }
+    #[test]
+    fn native_vpn_preserves_browser_identity_and_retries_allocation() {
+        let (_directory, mut enrollment) = fixture();
+        enrollment.config.vpn = Some(Vpn {
+            interface: "wghome".into(),
+            endpoint: "udp://vpn.example:59347".into(),
+        });
+        let browser = enrollment
+            .enroll_with(&key(2), &router(""), |_, _| Ok(()))
+            .unwrap();
+        let native = Router::parse(&format!(
+            "{}\n5: wghome inet 10.78.0.1/24 scope global wghome\n\nPEERS\n{} 10.78.0.2/32\n",
+            key(8),
+            key(9)
+        ))
+        .unwrap();
+        assert!(
+            enrollment
+                .native_profile_with(browser.clone(), &native, |_, _| Err(io::Error::other(
+                    "router temporarily offline"
+                )))
+                .is_err()
+        );
+        let profile = enrollment
+            .native_profile_with(browser.clone(), &native, |peer, address| {
+                assert_eq!(peer, key(2));
+                assert_eq!(address, Ipv4Addr::new(10, 78, 0, 3));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            profile["vpn"],
+            json!({"endpoint":"udp://vpn.example:59347","router_public_key":key(8),"tunnel_address":"10.78.0.3"})
+        );
+        let mut original = profile.clone();
+        original.as_object_mut().unwrap().remove("vpn");
+        assert_eq!(
+            original, browser,
+            "Adding native access must preserve the token, WSS peer, and cache identity"
+        );
+        let configured = Router::parse(&format!(
+            "{}\n5: wghome inet 10.78.0.1/24 scope global wghome\n\nPEERS\n{} 10.78.0.3/32\n",
+            key(8),
+            key(2)
+        ))
+        .unwrap();
+        assert_eq!(
+            enrollment
+                .native_profile_with(browser.clone(), &configured, |_, _| panic!(
+                    "existing peer must be reused"
+                ))
+                .unwrap(),
+            profile
+        );
+        enrollment.revoke_with(&key(2), || Ok(())).unwrap();
+        assert!(
+            enrollment
+                .native_profile_with(browser, &native, |_, _| panic!(
+                    "revoked peer must not return"
+                ))
+                .is_err()
+        );
+    }
+    #[test]
+    fn native_vpn_does_not_adopt_external_peers_or_conflicting_addresses() {
+        let (_directory, mut enrollment) = fixture();
+        enrollment.config.vpn = Some(Vpn {
+            interface: "wghome".into(),
+            endpoint: "udp://vpn.example:59347".into(),
+        });
+        let profile = enrollment
+            .enroll_with(&key(2), &router(""), |_, _| Ok(()))
+            .unwrap();
+        let existing = router(&format!("{} 10.77.0.8/32", key(2)));
+        assert!(
+            enrollment
+                .native_profile_with(profile.clone(), &existing, |_, _| panic!(
+                    "external peer must not change"
+                ))
+                .is_err()
+        );
+        let first = enrollment
+            .native_profile_with(profile.clone(), &router(""), |_, _| Ok(()))
+            .unwrap();
+        let conflict = router(&format!(
+            "{} {}/32",
+            key(9),
+            first["vpn"]["tunnel_address"].as_str().unwrap()
+        ));
+        assert!(
+            enrollment
+                .native_profile_with(profile, &conflict, |_, _| panic!(
+                    "address owner must not change"
+                ))
+                .is_err()
+        );
+    }
+    #[test]
+    fn native_vpn_configuration_requires_udp_and_a_separate_interface() {
+        let (directory, _) = fixture();
+        let path = directory.path().join("router.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for endpoint in [
+            "https://vpn.example:59347",
+            "udp://vpn.example",
+            "udp://vpn.example:0",
+            "udp://user@vpn.example:59347",
+            "udp://vpn.example:59347/tunnel",
+            "udp://vpn.example:59347?key=secret",
+        ] {
+            config["vpn"] = json!({"endpoint":endpoint,"interface":"wghome"});
+            fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            assert!(Config::read(&path).is_err(), "{endpoint}");
+        }
+        config["vpn"] = json!({"endpoint":"udp://vpn.example:59347","interface":"wg0"});
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(Config::read(&path).is_err());
+        config["vpn"]["interface"] = json!("wghome");
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(Config::read(&path).is_ok());
     }
     #[test]
     fn app_codes_expire_replace_and_consume_once_across_connections() {

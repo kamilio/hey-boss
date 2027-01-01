@@ -1,10 +1,12 @@
 import Foundation
+import Network
 
 @MainActor
 final class NativeTunnel {
     private var core: UnsafeMutableRawPointer?
-    private let socket: URLSessionWebSocketTask
-    private let session: URLSession
+    private let socket: URLSessionWebSocketTask?
+    private let session: URLSession?
+    private let udp: NWConnection?
     private let connection: Connection
     private let diagnostics: ConnectionDiagnostics
     private var ticking: Task<Void, Never>?
@@ -21,38 +23,71 @@ final class NativeTunnel {
         self.diagnostics.record(.connect)
         guard let remote = connection.remote, let backend = URL(string: remote.backend_url), let host = backend.host,
               let bridge = URL(string: remote.bridge_url), bridge.scheme == "wss" else { throw ConversationError("Remote connection settings are incomplete.") }
-        var config: [String: Any] = ["private_key": connection.privateKey, "router_public_key": remote.router_public_key,
-            "tunnel_address": remote.tunnel_address, "backend_host": remote.backend_address ?? host,
+        var config: [String: Any] = ["private_key": connection.privateKey, "router_public_key": remote.vpn?.router_public_key ?? remote.router_public_key,
+            "tunnel_address": remote.vpn?.tunnel_address ?? remote.tunnel_address, "backend_host": remote.backend_address ?? host,
             "tls": backend.scheme == "https", "server_name": host]
         if let dns = remote.dns_server { config["dns_server"] = dns }
         if let ca = remote.ca_certificate { config["ca_certificate"] = ca }
         let json = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
         guard let core = json.withCString({ hc_create($0) }) else { throw ConversationError("The private tunnel configuration is invalid.") }
         self.core = core
-        let delegate = NoRedirects(caCertificate: remote.ca_certificate)
-        session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-        var request = URLRequest(url: bridge)
-        request.setValue(connection.origin.absoluteString, forHTTPHeaderField: "Origin")
-        request.setValue(self.diagnostics.id.uuidString, forHTTPHeaderField: "X-Hey-Connection")
-        socket = session.webSocketTask(with: request); socket.maximumMessageSize = 65536
-        delegate.webSocketEvent = { [weak self, diagnostics = self.diagnostics] stage, error, status in
-            Task { @MainActor in
-                if let self, self.core != nil, let error { self.recordFailure(error, stage: stage, status: status) }
-                else { diagnostics.record(stage, error: error, status: status) }
+        if let vpn = remote.vpn {
+            guard let endpoint = URLComponents(string: vpn.endpoint), let hostname = endpoint.host,
+                  let number = endpoint.port, let port = NWEndpoint.Port(rawValue: UInt16(exactly: number) ?? 0), port.rawValue != 0 else {
+                hc_destroy(core); self.core = nil
+                throw ConversationError("The VPN address is invalid.")
+            }
+            session = nil; socket = nil
+            udp = NWConnection(host: NWEndpoint.Host(hostname), port: port, using: .udp)
+        } else {
+            udp = nil
+            let delegate = NoRedirects(caCertificate: remote.ca_certificate)
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            self.session = session
+            var request = URLRequest(url: bridge)
+            request.setValue(connection.origin.absoluteString, forHTTPHeaderField: "Origin")
+            request.setValue(self.diagnostics.id.uuidString, forHTTPHeaderField: "X-Hey-Connection")
+            socket = session.webSocketTask(with: request); socket?.maximumMessageSize = 65536
+            delegate.webSocketEvent = { [weak self, diagnostics = self.diagnostics] stage, error, status in
+                Task { @MainActor in
+                    if let self, self.core != nil, let error { self.recordFailure(error, stage: stage, status: status) }
+                    else { diagnostics.record(stage, error: error, status: status) }
+                }
             }
         }
-        socket.resume()
+        udp?.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .waiting(let error), .failed(let error):
+                Task { @MainActor in self?.recordFailure(error, stage: .request_failed) }
+            default: break
+            }
+        }
+        udp?.start(queue: .global(qos: .userInitiated))
+        socket?.resume()
         receiving = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
-                    let message = try await socket.receive()
+                    let data: Data
+                    if let udp {
+                        data = try await withCheckedThrowingContinuation { continuation in
+                            udp.receiveMessage { bytes, _, _, error in
+                                if let error { continuation.resume(throwing: error) }
+                                else { continuation.resume(returning: bytes ?? Data()) }
+                            }
+                        }
+                    } else {
+                        guard let socket, case .data(let bytes) = try await socket.receive(), !bytes.isEmpty else {
+                            throw ConversationError("Unexpected tunnel response.")
+                        }
+                        data = bytes
+                    }
                     guard let core = self.core else { return }
-                    guard case .data(let data) = message, !data.isEmpty else { throw ConversationError("Unexpected tunnel response.") }
+                    if data.isEmpty { continue }
                     try data.withUnsafeBytes { raw in try self.check(hc_receive(core, raw.bindMemory(to: UInt8.self).baseAddress!, data.count)) }
                     try self.check(hc_poll(core))
                     self.wake()
-                } catch { self.recordFailure(error, stage: .websocket_receive); return }
+                } catch { self.recordFailure(error, stage: udp == nil ? .websocket_receive : .request_failed); return }
             }
         }
         ticking = Task { [weak self] in
@@ -64,7 +99,15 @@ final class NativeTunnel {
                     while true {
                         let count = hc_packet(core, &self.buffer); try self.check(count)
                         if count == 0 { break }
-                        try await socket.send(.data(Data(self.buffer.prefix(Int(count)))))
+                        let packet = Data(self.buffer.prefix(Int(count)))
+                        if let udp {
+                            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                                udp.send(content: packet, completion: .contentProcessed { error in
+                                    if let error { continuation.resume(throwing: error) }
+                                    else { continuation.resume() }
+                                })
+                            }
+                        } else { try await socket?.send(.data(packet)) }
                         if self.core == nil { return }
                     }
                     if self.needsPoll { continue }
@@ -73,7 +116,7 @@ final class NativeTunnel {
                     self.sleeping = sleeper
                     await sleeper.value
                     self.sleeping = nil
-                } catch { self.recordFailure(error, stage: .websocket_send); return }
+                } catch { self.recordFailure(error, stage: udp == nil ? .websocket_send : .request_failed); return }
             }
         }
     }
@@ -88,7 +131,7 @@ final class NativeTunnel {
         diagnostics.record(.close)
         ticking?.cancel(); sleeping?.cancel(); receiving?.cancel()
         ticking = nil; sleeping = nil; receiving = nil
-        socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel()
+        udp?.cancel(); socket?.cancel(with: .goingAway, reason: nil); session?.invalidateAndCancel()
         idleStreams.removeAll()
         if let core { hc_destroy(core); self.core = nil }
     }

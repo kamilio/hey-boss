@@ -1,6 +1,7 @@
 import https from 'node:https';
 import http from 'node:http';
 import net from 'node:net';
+import dgram from 'node:dgram';
 import {readFileSync} from 'node:fs';
 import {spawn, execFileSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
@@ -12,6 +13,17 @@ const replays=process.env.CONVERSATION_REPLAY?JSON.parse(readFileSync(process.en
 const origin='https://127.0.0.1:4788';
 let offline=false, remote=false, lost=false, delayedMute=false, revision=1, selected='11111111-1111-4111-8111-111111111111', session=null, muted=false, paused=false, played=0;
 let localDown=false, localHang=false, leaveAfterSend=false, sendAttempts=0, bridgeOpens=0;
+let bridgeDown=false;
+let upgradeVPN=false;
+let vpnDown=false, vpnClient;
+const vpnProxy=dgram.createSocket('udp4');
+vpnProxy.on('message',(packet,address)=>{
+  if(vpnDown || !peerConfig)return;
+  const [host,port]=peerConfig.router_endpoint.split(':');
+  if(address.port===Number(port)) { if(vpnClient)vpnProxy.send(packet,vpnClient.port,vpnClient.address); }
+  else { vpnClient=address;vpnProxy.send(packet,Number(port),host); }
+});
+vpnProxy.bind(0,'127.0.0.1');
 const localSockets=new Set(), bridgeSockets=new Set();
 const chats=new Map([[selected,{id:selected,title:'Plan for today',messages:[]}]]), receipts=new Map();
 let inputSequence=0,inputAccepted=0,inputOffset=0,inputBytes=0,inputRetries=0,inputMismatches=0;
@@ -53,6 +65,7 @@ async function resetBridge() {
 }
 // Count actual tunnel TCP lifetimes without terminating TLS or WebSocket frames.
 const bridgeProxy=net.createServer(client=>{
+  if(bridgeDown){client.destroy();return;}
   client.setNoDelay(true);
   bridgeSockets.add(client);bridgeOpens++;
   const backend=net.connect(4789,'127.0.0.1');
@@ -82,6 +95,12 @@ async function handler(req,res) {
   if(req.url==='/replays' && req.socket.localPort===4787)return json(replays.map(({title,messages,visuals})=>({title,messages:messages.length,visuals})));
   if(req.url==='/control') {
     const input=bytes?JSON.parse(bytes):{};
+    if(input.reset)vpnDown=false;
+    if('vpnDown'in input)vpnDown=input.vpnDown;
+    if(input.reset)upgradeVPN=false;
+    if('upgradeVPN'in input)upgradeVPN=input.upgradeVPN;
+    if(input.reset)bridgeDown=false;
+    if('bridgeDown'in input){bridgeDown=input.bridgeDown;if(bridgeDown)for(const socket of bridgeSockets)socket.destroy();}
     if(input.reset||input.releaseIdleState){deferIdleState=false;for(const reply of idleResponses.splice(0))reply();}
     if(input.reset||input.releaseRemoteInput){holdRemoteInput=false;for(const reply of remoteInputReplies.splice(0))reply();}
     if('holdRemoteInput'in input)holdRemoteInput=input.holdRemoteInput;
@@ -168,7 +187,8 @@ async function handler(req,res) {
     return json({firstInput:inputPackets.values().next().value?.toString('base64'),startRequests,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
-  if(req.url==='/test-profile' && req.socket.localPort===4787) {
+  if((req.url==='/test-profile' && req.socket.localPort===4787) || req.url==='/enroll') {
+    if(req.url==='/enroll' && (!upgradeVPN || req.headers.origin!==origin || req.headers.authorization!=='Bearer fixture-token'))return json({},403);
     try {
       if(!peerConfig)return json({},503);
       const input=JSON.parse(bytes);
@@ -181,6 +201,7 @@ async function handler(req,res) {
       const enrolled=await fetch(peerConfig.control_url,{method:'POST',body:JSON.stringify({public_key,address:'10.254.254.2'})});
       if(!enrolled.ok)return json({},503);
       const profile={public_key,bridge_url:'wss://127.0.0.1:4788/tunnel',router_public_key:peerConfig.router_public_key,tunnel_address:'10.254.254.2',backend_url:'https://backend.internal:8443/',backend_address:'10.254.254.1',ca_certificate:peerConfig.ca_certificate,token:'fixture-token',local_url:'https://127.0.0.1:8443'};
+      if(input.udp || req.url==='/enroll')profile.vpn={endpoint:'udp://127.0.0.1:'+vpnProxy.address().port,router_public_key:peerConfig.router_public_key,tunnel_address:'10.254.254.2'};
       if(input.copyToSimulator)execFileSync('xcrun',['simctl','pbcopy',process.env.CONVERSATION_SIMULATOR||'booted'],{input:JSON.stringify(profile)});
       return json(profile);
     } catch(error) {

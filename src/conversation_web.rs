@@ -336,7 +336,7 @@ fn handle(
                 None,
             );
         };
-        return pair_app::exchange(req, host, enrollment, |key| enrollment.enroll(key));
+        return pair_app::exchange(req, host, enrollment, |key| enrollment.enroll_native(key));
     }
     if matches!(req.method(), Method::Get | Method::Head) {
         if let Some((revision, file, mime)) = install_asset(req.url()) {
@@ -412,7 +412,7 @@ fn handle(
         .strip_prefix("Bearer ")
         .unwrap_or("")
         .to_owned();
-    let website = matches!(req.url(), "/api" | "/diagnostics")
+    let website = matches!(req.url(), "/api" | "/diagnostics" | "/enroll")
         && enrollment.is_some_and(|e| e.website_origin(field("Origin")));
     let credential = if !bearer.is_empty() {
         bearer.as_str()
@@ -491,7 +491,12 @@ fn handle(
         if !paired && !enrollment.owns(credential, public_key) {
             return reply(req, 403, "text/plain", vec![], None, None);
         }
-        return match enrollment.enroll(public_key) {
+        let profile = if p["transport"] == "udp" {
+            enrollment.enroll_native(public_key)
+        } else {
+            enrollment.enroll(public_key)
+        };
+        return match profile {
             Ok(profile) => reply(
                 req,
                 200,

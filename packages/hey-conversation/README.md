@@ -5,7 +5,7 @@ Keychain sign-in, durable text outbox, and the shared Rust WireGuard core.
 
 ```text
 iPhone ── trusted LAN HTTPS ───────── private Conversations service
-   └──── Rust WireGuard over relay WSS ────────┘
+   └──── Rust WireGuard UDP → home VPN ────────┘
 ```
 
 ## Install and renew
@@ -61,7 +61,7 @@ The iPhone's private key stays in Keychain. A valid profile is saved before the
 first connection, so retries and app updates do not require pairing again. After
 the first successful exchange, the app also accepts just a fresh code.
 
-Use Settings → Update connection when the relay address changes. Updating the
+Use Settings → Update connection when the server address changes. Updating the
 same Mac keeps drafts and queued message IDs. Recent transcript and unsent text
 remain available after an offline relaunch. Earlier messages are available online;
 reading history keeps the latest offline transcript intact.
@@ -75,8 +75,19 @@ private backend certificate is also verified inside Rust. No system VPN or
 device-wide routing is installed; only Conversations traffic enters
 the tunnel. Public IP literals are rejected in bridge and LAN URLs, including
 saved profiles, without discarding drafts or the local identity. No home router
-ports need exposure. Omit `local_url` until trusted private DNS is available;
-then the app prefers LAN while reachable and closes the tunnel on return.
+web ports need exposure. The native app uses the existing VPN's UDP port when
+`router.json` includes `"vpn":{"interface":"wghome","endpoint":"udp://vpn-host:59347"}`.
+Use a separate WireGuard interface from the browser bridge and allow its peers
+to reach the Mac's Conversations HTTPS port, including the return route or SNAT.
+Enrollment preserves existing VPN peers and assigns each phone its own address.
+Browser profiles continue using the WSS bridge.
+
+Existing native pairings learn and verify the VPN settings automatically on
+their next successful connection at home; open the updated app there once before
+leaving. New app pairings include them immediately. The app prefers trusted LAN
+HTTPS, uses the Rust tunnel away from home, and closes it when LAN returns.
+Both paths verify the Mac's HTTPS certificate. Offline launch shows saved chats
+and keeps queued text until connectivity returns, without pairing again.
 
 Voice continues in the background; a call or disconnected headset ends capture.
 

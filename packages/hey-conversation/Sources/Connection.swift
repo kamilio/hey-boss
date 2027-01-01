@@ -20,10 +20,17 @@ struct Connection: Codable {
         var ca_certificate: String?
         var token: String
         var local_url: String?
+        var vpn: VPN?
+
+        struct VPN: Codable {
+            var endpoint: String
+            var router_public_key: String
+            var tunnel_address: String
+        }
     }
 
     var localOrigin: URL? {
-        remote?.local_url.flatMap(URL.init(string:))
+        (remote?.local_url ?? (remote?.vpn == nil ? nil : remote?.backend_url)).flatMap(URL.init(string:))
     }
     var storageID: String {
         remote.map { $0.router_public_key + "|" + $0.backend_url } ?? origin.absoluteString
@@ -87,6 +94,18 @@ struct Connection: Codable {
     }
 
     private static func validatedOrigin(_ remote: Remote) throws -> URL {
+        if let vpn = remote.vpn {
+            guard let endpoint = URLComponents(string: vpn.endpoint), endpoint.scheme == "udp",
+                  let host = endpoint.host, !host.isEmpty, endpoint.user == nil, endpoint.password == nil,
+                  endpoint.path.isEmpty, endpoint.query == nil, endpoint.fragment == nil,
+                  let port = endpoint.port, (1...65535).contains(port),
+                  vpn.endpoint.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                  let key = Data(base64Encoded: vpn.router_public_key), key.count == 32,
+                  key.contains(where: { $0 != 0 }), key.base64EncodedString() == vpn.router_public_key,
+                  ipv4(vpn.tunnel_address) else {
+                throw ConversationError("The connection profile has invalid VPN settings.")
+            }
+        }
         try checkEndpointHost(remote.bridge_url)
         if let local = remote.local_url { try checkEndpointHost(local) }
         guard var bridge = URLComponents(string: remote.bridge_url), bridge.scheme == "wss",
@@ -250,6 +269,8 @@ final class Transport {
     private var probing: Task<Bool, Never>?
     private var remoteRequests = 0
     private var closed = false
+    private var updating: Task<Void, Never>?
+    private var updated = Date.distantPast
     private let pathMonitor = NWPathMonitor()
     private var networkRevision = 0
     private(set) var route = "Wi-Fi"
@@ -270,7 +291,7 @@ final class Transport {
     func close() {
         guard !closed else { return }
         diagnostics.record(.close)
-        closed = true; pathMonitor.cancel(); probing?.cancel(); tunnel?.close(); tunnel = nil; session.invalidateAndCancel()
+        closed = true; pathMonitor.cancel(); probing?.cancel(); updating?.cancel(); tunnel?.close(); tunnel = nil; session.invalidateAndCancel()
     }
 
     func networkChanged(_ path: NWPath) {
@@ -375,7 +396,39 @@ final class Transport {
                 throw error
             }
         }
-        return try await decoded(response)
+        let value = try await decoded(response)
+        if fields["action"] as? String == "state" { updateVPN() }
+        return value
+    }
+    private func updateVPN() {
+        guard !closed, connection.remote?.vpn == nil, updating == nil, Date().timeIntervalSince(updated) > 60,
+              let remote = connection.remote, let key = remote.public_key,
+              let backend = URL(string: remote.backend_url) else { return }
+        updated = Date()
+        updating = Task {
+            defer { updating = nil }
+            do {
+                var request = URLRequest(url: (connection.localOrigin ?? backend).appendingPathComponent("enroll"))
+                request.httpMethod = "POST"
+                request.setValue(connection.origin.absoluteString, forHTTPHeaderField: "Origin")
+                request.setValue("Bearer \(remote.token)", forHTTPHeaderField: "Authorization")
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try JSONSerialization.data(withJSONObject: ["public_key": key, "transport": "udp"])
+                let (bytes, response) = try await data(for: request)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+                let next = try Connection.profile(String(decoding: bytes, as: UTF8.self))
+                guard next.remote?.vpn != nil, next.storageID == connection.storageID else { return }
+                let candidate = try NativeTunnel(connection: next)
+                defer { candidate.close() }
+                _ = try await decoded(candidate.request(body: JSONSerialization.data(withJSONObject: ["action": "state"])))
+                try Task.checkCancellation()
+                guard !closed, remoteRequests == 0 else { return }
+                try next.save()
+                tunnel?.close(); tunnel = nil; connection = next
+                checked = .distantPast
+                startLocalProbe()
+            } catch { /* Keep the working saved connection; retry on a later state update. */ }
+        }
     }
     private nonisolated func decoded(_ response: (Int, Data)) async throws -> [String: Any] {
         guard response.0 != 403 else { throw ConversationError("Your Mac needs a fresh connection profile.") }

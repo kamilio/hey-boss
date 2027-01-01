@@ -3,16 +3,34 @@ import Security
 import Network
 @testable import HeyConversation
 
-@MainActor func fixtureProfile() async throws -> String {
+@MainActor func fixtureProfile(udp: Bool = false) async throws -> String {
     var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/test-profile")!)
     request.httpMethod = "POST"
-    request.httpBody = try JSONSerialization.data(withJSONObject: ["public_key": Connection.identity().publicKey.rawRepresentation.base64EncodedString()])
+    request.httpBody = try JSONSerialization.data(withJSONObject: ["public_key": Connection.identity().publicKey.rawRepresentation.base64EncodedString(), "udp": udp])
     let (data, response) = try await URLSession.shared.data(for: request)
     guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ConversationError("Fixture profile enrollment failed.") }
     return String(decoding: data, as: UTF8.self)
 }
 
 final class ProfileTests: XCTestCase {
+    func testNativeVPNProfileKeepsIdentityAndRejectsMalformedEndpoints() throws {
+        var value = try profile()
+        let original = try Connection.profile(encoded(value))
+        value["vpn"] = ["endpoint": "udp://vpn.example:59347", "router_public_key": Data(repeating: 2, count: 32).base64EncodedString(), "tunnel_address": "10.77.42.3"]
+        let native = try Connection.profile(encoded(value))
+        XCTAssertEqual(native.storageID, original.storageID)
+        XCTAssertEqual(native.privateKey, original.privateKey)
+        XCTAssertEqual(native.remote?.vpn?.endpoint, "udp://vpn.example:59347")
+        for endpoint in ["https://vpn.example:59347", "udp://vpn.example", "udp://vpn.example:0", "udp://user@vpn.example:59347", "udp://vpn.example:59347/tunnel", "udp://vpn.example:59347?key=secret"] {
+            var vpn = try XCTUnwrap(value["vpn"] as? [String: String]); vpn["endpoint"] = endpoint; value["vpn"] = vpn
+            XCTAssertThrowsError(try Connection.profile(encoded(value)), endpoint)
+        }
+        var vpn = try XCTUnwrap(value["vpn"] as? [String: String]); vpn["endpoint"] = "udp://203.0.113.7:59347"; value["vpn"] = vpn
+        XCTAssertNoThrow(try Connection.profile(encoded(value)), "Public UDP is the existing VPN, not a public web listener.")
+        vpn["router_public_key"] = Data(repeating: 0, count: 32).base64EncodedString(); value["vpn"] = vpn
+        XCTAssertThrowsError(try Connection.profile(encoded(value)))
+    }
+
     private func encoded(_ profile: [String: Any]) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: profile), as: UTF8.self)
     }

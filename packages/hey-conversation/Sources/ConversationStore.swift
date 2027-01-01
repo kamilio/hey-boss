@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import Network
 
 struct Chat: Codable, Identifiable {
     let id: String
@@ -927,6 +928,13 @@ final class ConversationStore {
     }
     private func retryableTransportError(_ error: Error) -> Bool {
         if let failure = error as? ConversationError { return failure.retryable }
+        if let failure = error as? NWError {
+            switch failure {
+            case .posix, .dns: return true
+            case .tls: return false
+            @unknown default: return false
+            }
+        }
         if let failure = error as? POSIXError {
             return [.ECONNABORTED, .ECONNRESET, .ECONNREFUSED, .ENETDOWN, .ENETRESET,
                     .ENETUNREACH, .EHOSTDOWN, .EHOSTUNREACH, .ETIMEDOUT, .EPIPE].contains(failure.code)
@@ -935,6 +943,6 @@ final class ConversationStore {
         return failure.domain == NSURLErrorDomain && [NSURLErrorCancelled, NSURLErrorTimedOut,
             NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost,
             NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet, NSURLErrorInternationalRoamingOff,
-            NSURLErrorCallIsActive, NSURLErrorDataNotAllowed].contains(failure.code)
+            NSURLErrorCallIsActive, NSURLErrorDataNotAllowed, NSURLErrorSecureConnectionFailed].contains(failure.code)
     }
 }
