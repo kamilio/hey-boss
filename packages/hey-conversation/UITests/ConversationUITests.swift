@@ -6,6 +6,9 @@ final class ConversationUITests: XCTestCase {
         continueAfterFailure = false
         _ = try pairFixture(udp: true)
         defer { try? control(["reset": true]); app.terminate() }
+        // Saved outboxes from an interrupted test must stay in their original chat.
+        app.buttons["New conversation"].tap()
+        XCTAssertTrue(app.staticTexts["Saved while away from home."].waitForNonExistence(timeout: 5))
         app.terminate()
         try control(["localHang": true, "bridgeDown": true])
         app.launch()
