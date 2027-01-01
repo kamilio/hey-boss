@@ -12,6 +12,18 @@ final class ConnectionDiagnosticsTests: XCTestCase {
                        tunnel_address: "10.77.0.2", backend_url: "https://\(host):8443", ca_certificate: "fixture-ca", token: "private-token"))
     }
 
+    func testLegacyPairingUsesPinnedMacBeforeVPNEnrollment() {
+        var saved = connection()
+        saved.remote?.backend_url = "https://mac.local:4785/"
+        XCTAssertEqual(saved.localOrigin?.absoluteString, "https://mac.local:4785/")
+        saved.remote?.ca_certificate = nil
+        XCTAssertNil(saved.localOrigin)
+        saved.remote?.ca_certificate = "fixture-ca"
+        saved.remote?.backend_url = "https://different.local:4785/"
+        XCTAssertNil(saved.localOrigin)
+        XCTAssertNil(connection(host: "example.com").localOrigin)
+    }
+
     func testCollectorOnlyUsesMatchingLANBackendWithCA() throws {
         for host in ["mac.local", "Mac.LOCAL", "mac.local.", "192.168.1.20", "10.1.2.3", "172.16.0.1", "169.254.1.2", "[fd12::1]", "[fe80::1]"] {
             XCTAssertEqual(ConnectionDiagnostics.endpoint(connection(host: host))?.path, "/diagnostics", host)

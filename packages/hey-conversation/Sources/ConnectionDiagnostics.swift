@@ -80,15 +80,7 @@ final class ConnectionDiagnostics {
     deinit { session.invalidateAndCancel() }
 
     static func endpoint(_ connection: Connection) -> URL? {
-        guard let remote = connection.remote, let ca = remote.ca_certificate, !ca.isEmpty,
-              var backend = URLComponents(string: remote.backend_url), backend.scheme == "https",
-              backend.user == nil, backend.password == nil, backend.query == nil, backend.fragment == nil,
-              backend.path.isEmpty || backend.path == "/", (1...65535).contains(backend.port ?? 443),
-              let host = backend.host?.lowercased(),
-              let bridge = URLComponents(string: remote.bridge_url), bridge.scheme == "wss",
-              host == bridge.host?.lowercased(), isLANHost(host) else { return nil }
-        backend.path = "/diagnostics"
-        return backend.url
+        connection.pinnedLANBackend?.appendingPathComponent("diagnostics")
     }
 
     nonisolated static func isLANHost(_ value: String) -> Bool {

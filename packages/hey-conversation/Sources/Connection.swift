@@ -30,7 +30,19 @@ struct Connection: Codable {
     }
 
     var localOrigin: URL? {
-        (remote?.local_url ?? (remote?.vpn == nil ? nil : remote?.backend_url)).flatMap(URL.init(string:))
+        guard let remote else { return nil }
+        if let local = remote.local_url { return URL(string: local) }
+        // Older pairings can reach the pinned Mac even before VPN enrollment.
+        guard remote.vpn != nil || pinnedLANBackend != nil else { return nil }
+        return URL(string: remote.backend_url)
+    }
+    var pinnedLANBackend: URL? {
+        guard let remote, let ca = remote.ca_certificate, !ca.isEmpty,
+              let backend = Self.httpsOrigin(remote.backend_url),
+              let host = backend.host?.lowercased(),
+              let bridge = URLComponents(string: remote.bridge_url), bridge.scheme == "wss",
+              host == bridge.host?.lowercased(), ConnectionDiagnostics.isLANHost(host) else { return nil }
+        return backend.url
     }
     var storageID: String {
         remote.map { $0.router_public_key + "|" + $0.backend_url } ?? origin.absoluteString
