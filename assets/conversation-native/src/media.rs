@@ -22,11 +22,18 @@ pub async fn prepare(
     resources: &Path,
     http: &reqwest::Client,
 ) -> Result<Value> {
+    let style = args
+        .get("drawingStyle")
+        .filter(|v| !v.is_null())
+        .map(conversation_diagrams::resolve_style)
+        .transpose()
+        .map_err(anyhow::Error::msg)?
+        .filter(|v| !v.is_null());
     let mut sources = args
         .as_object()
         .context("Expected a media source")?
         .iter()
-        .filter(|(k, v)| k.as_str() != "title" && !v.is_null());
+        .filter(|(k, v)| !matches!(k.as_str(), "title" | "drawingStyle") && !v.is_null());
     let (key, source) = sources.next().context("Missing media source")?;
     ensure!(sources.next().is_none(), "Provide one media source.");
     let mut kind = key.as_str();
@@ -128,8 +135,14 @@ pub async fn prepare(
     };
     ensure!(bytes.len() <= LIMIT, "Media exceeds the size limit.");
     if kind == "falstad" {
-        ensure!(bytes.len() <= 1024 * 1024, "Circuit exceeds the size limit.");
-        ensure!(!std::str::from_utf8(&bytes)?.trim().is_empty(), "Circuit is empty.");
+        ensure!(
+            bytes.len() <= 1024 * 1024,
+            "Circuit exceeds the size limit."
+        );
+        ensure!(
+            !std::str::from_utf8(&bytes)?.trim().is_empty(),
+            "Circuit is empty."
+        );
     }
     if matches!(kind, "mermaid" | "graphviz") {
         ensure!(
@@ -138,6 +151,9 @@ pub async fn prepare(
         );
         let mut cmd = Command::new(resources.join("conversation-diagram"));
         cmd.arg(kind);
+        if let Some(style) = &style {
+            cmd.arg(style.to_string());
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -184,7 +200,11 @@ pub async fn prepare(
         .filter(|s| !s.is_empty())
         .or(name.as_deref())
         .unwrap_or(if kind == "Image" { "Image" } else { "Diagram" });
-    Ok(json!({"kind":kind,"title":title,"data":STANDARD.encode(bytes)}))
+    let mut result = json!({"kind":kind,"title":title,"data":STANDARD.encode(bytes)});
+    if let Some(style) = style {
+        result["drawingStyle"] = style;
+    }
+    Ok(result)
 }
 fn ext(p: &Path) -> Option<String> {
     p.extension()?.to_str().map(str::to_ascii_lowercase)

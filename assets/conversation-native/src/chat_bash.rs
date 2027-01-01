@@ -357,9 +357,18 @@ fn extension(path: &str) -> String {
 fn display_request(ctx: &CommandContext<'_>) -> Result<Value> {
     let mut file = None;
     let mut slide = None;
+    let mut style = None;
     let mut args = ctx.args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--slide" {
+        if arg == "--style" {
+            ensure!(style.is_none(), "Duplicate --style");
+            let value = args.next().context("Missing drawing style")?;
+            style = Some(match value.as_str() {
+                "classic" | "sketch" => json!(value),
+                _ => serde_json::from_str(value)
+                    .context("Expected classic, sketch or a drawing style object")?,
+            });
+        } else if arg == "--slide" {
             ensure!(slide.is_none(), "Duplicate --slide");
             let number: u64 = args.next().context("Missing slide number")?.parse()?;
             ensure!(number > 0, "Slides are numbered from 1");
@@ -367,7 +376,7 @@ fn display_request(ctx: &CommandContext<'_>) -> Result<Value> {
         } else {
             ensure!(
                 !arg.starts_with('-') && file.is_none(),
-                "Use {} FILE [--slide N]",
+                "Use {} FILE [--slide N] [--style STYLE]",
                 ctx.command
             );
             file = Some(arg);
@@ -375,21 +384,27 @@ fn display_request(ctx: &CommandContext<'_>) -> Result<Value> {
     }
     if ctx.command == "hide" {
         ensure!(
-            file.is_none() && slide.is_none(),
+            file.is_none() && slide.is_none() && style.is_none(),
             "Use hide without arguments"
         );
         return Ok(json!({"action":"hide"}));
     }
     let Some(file) = file else {
         ensure!(
-            ctx.command == "show" && slide.is_none(),
-            "Use show, show FILE [--slide N], or render FILE [--slide N]"
+            ctx.command == "show" && slide.is_none() && style.is_none(),
+            "Use show, show FILE [--slide N] [--style STYLE], or render FILE [--slide N] [--style STYLE]"
         );
         return Ok(json!({"action":"inspect"}));
     };
     let path = resolve_posix_path(ctx.cwd, file);
     let bytes = read(ctx, &path)?;
     let mut data = json!({"action":ctx.command,"title":file});
+    if let Some(style) = style {
+        let resolved = conversation_diagrams::resolve_style(&style).map_err(anyhow::Error::msg)?;
+        if !resolved.is_null() {
+            data["drawingStyle"] = resolved;
+        }
+    }
     if let Some(slide) = slide {
         data["slide"] = json!(slide);
     }
@@ -419,6 +434,9 @@ fn display_request(ctx: &CommandContext<'_>) -> Result<Value> {
 
 async fn prepare_display(mut request: Value, tools: &Plugins<'_>) -> Result<Value> {
     if let Some(mut bundle) = request.as_object_mut().unwrap().remove("bundle") {
+        if let Some(style) = request.get("drawingStyle") {
+            bundle["drawingStyle"] = style.clone();
+        }
         let mut markdown = field(&bundle, "markdown")?.to_owned();
         let assets = bundle["assets"].as_object_mut().context("Missing assets")?;
         let mut replacements = Vec::new();
@@ -462,6 +480,9 @@ async fn prepare_display(mut request: Value, tools: &Plugins<'_>) -> Result<Valu
         });
         let mut size = markdown.len();
         for asset in assets.values_mut() {
+            if let Some(style) = request.get("drawingStyle") {
+                asset["drawingStyle"] = style.clone();
+            }
             let mime = asset["image"]["mimeType"]
                 .as_str()
                 .unwrap_or("image/svg+xml")
@@ -481,7 +502,10 @@ async fn prepare_display(mut request: Value, tools: &Plugins<'_>) -> Result<Valu
         bundle["markdown"] = json!(markdown);
         request["kind"] = json!("Slides");
         request["data"] = json!(STANDARD.encode(serde_json::to_vec(&bundle)?));
-    } else if let Some(source) = request.as_object_mut().unwrap().remove("source") {
+    } else if let Some(mut source) = request.as_object_mut().unwrap().remove("source") {
+        if let Some(style) = request.get("drawingStyle") {
+            source["drawingStyle"] = style.clone();
+        }
         let media =
             media::prepare(&source, tools.cwd, tools.home, tools.resources, tools.http).await?;
         request["kind"] = media["kind"].clone();

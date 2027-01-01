@@ -111,7 +111,7 @@ async fn media_reads_live_edits_bundles_diagrams_and_returns_persisted_images() 
     let dir = tempfile::tempdir_in(".")?;
     let state = dir.path().join("chat.json");
     let mut chat = ChatBash::open(&state)?;
-    let command = "cat > deck.md <<'EOF'\n# First\n![graph](graph.dot)\n![circuit](test.circuit)\n![inline](data:image/png;base64,YQ==)\n---\n# Second\n```mermaid\ngraph LR; A-->B\n```\n```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n```\n```falstad\n$ 1 0.000005 10.2 50 5 50\n```\nEOF\nprintf 'digraph { a -> b }' > graph.dot\nprintf '$ 1 0.000005 10.2 50 5 50' > test.circuit\nshow deck.md --slide 2\ncat .presentation.json\nrender deck.md --slide 1\nshow\nhide\ncat .presentation.json";
+    let command = "cat > deck.md <<'EOF'\n# First\n![graph](graph.dot)\n![circuit](test.circuit)\n![inline](data:image/png;base64,YQ==)\n---\n# Second\n```mermaid\ngraph LR; A-->B\n```\n```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n```\n```falstad\n$ 1 0.000005 10.2 50 5 50\n```\nEOF\nprintf 'digraph { a -> b }' > graph.dot\nprintf '$ 1 0.000005 10.2 50 5 50' > test.circuit\nshow deck.md --slide 2 --style sketch\ncat .presentation.json\nrender deck.md --slide 1\nshow\nhide\ncat .presentation.json";
     let (content, events) = call(&mut chat, command).await?;
     assert!(
         content[0]["text"]
@@ -137,6 +137,14 @@ async fn media_reads_live_edits_bundles_diagrams_and_returns_persisted_images() 
     assert_eq!(show["kind"], "Slides");
     assert_eq!(show["slide"], 2);
     let bundle: Value = serde_json::from_slice(&STANDARD.decode(show["data"].as_str().unwrap())?)?;
+    assert_eq!(show["drawingStyle"]["seed"], 7);
+    assert_eq!(bundle["drawingStyle"], show["drawingStyle"]);
+    let render = events
+        .iter()
+        .filter_map(|e| e.get("ConversationMedia"))
+        .find(|v| v["action"] == "render")
+        .unwrap();
+    assert!(render.get("drawingStyle").is_none());
     let markdown = bundle["markdown"].as_str().unwrap();
     assert!(!markdown.contains("```"));
     assert!(markdown.contains("![graph](graph.dot)\n\n![circuit](test.circuit)\n\n![inline]"));
@@ -152,6 +160,7 @@ async fn media_reads_live_edits_bundles_diagrams_and_returns_persisted_images() 
         .as_str()
         .unwrap();
     let svg = STANDARD.decode(inline.strip_prefix("data:image/svg+xml;base64,").unwrap())?;
+    assert!(std::str::from_utf8(&svg)?.contains("Chalkboard SE"));
     assert!(String::from_utf8(svg)?.contains(r#"class="mmdc-node" data-id="A""#));
     assert!(
         assets["graph.dot"]
@@ -257,5 +266,41 @@ async fn cancelled_execution_preserves_completed_writes_before_reopening() -> Re
     .await???;
     let (result, _) = call(&mut chat, "cat saved.txt; test ! -e cancelled.txt").await?;
     assert_eq!(result[0]["text"], "saved\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn drawing_style_is_local_to_each_show() -> Result<()> {
+    let dir = tempfile::tempdir_in(".")?;
+    let mut chat = ChatBash::open(&dir.path().join("drawing.agent.json"))?;
+    let (_, events) = call(
+        &mut chat,
+        r##"
+printf 'flowchart LR\nA[Client] --> B[Server]' > flow.mmd
+show flow.mmd
+show flow.mmd --style sketch
+show flow.mmd --style '{"fontFamily":"Georgia","ink":"#284060"}'
+show flow.mmd --style classic
+show flow.mmd --style '{"ink":"url(bad)"}'
+show flow.mmd --style sketch --style sketch
+show flow.mmd
+"##,
+    )
+    .await?;
+    let shows: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.get("ConversationMedia"))
+        .filter(|v| v["action"] == "show")
+        .collect();
+    assert_eq!(shows.len(), 5);
+    let svg = |i: usize| {
+        String::from_utf8(STANDARD.decode(shows[i]["data"].as_str().unwrap()).unwrap()).unwrap()
+    };
+    assert_eq!(svg(0), svg(3));
+    assert_eq!(svg(0), svg(4));
+    assert!(shows[0].get("drawingStyle").is_none());
+    assert!(svg(1).contains("Chalkboard SE") && svg(1).contains(" Q "));
+    assert!(svg(2).contains("Georgia") && svg(2).contains("#284060"));
+    assert!(!svg(2).contains("Chalkboard SE"));
     Ok(())
 }

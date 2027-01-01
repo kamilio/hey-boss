@@ -34,7 +34,7 @@ pub fn schemas() -> Vec<Value> {
         ("chat_bash",include_str!("../../conversation-tools/chat_bash.md"),cmd.clone()),
         ("batch",include_str!("../../conversation-tools/batch.md"),object(json!({"commands":{"type":"array","items":cmd,"minItems":1,"maxItems":8}}),&["commands"])),
         ("inspect_window",include_str!("../../conversation-tools/inspect_window.md"),object(json!({"target":s,"mode":{"type":"string","enum":["accessibility","screenshot","both"]}}),&["target","mode"])),
-        ("show_media",include_str!("../../conversation-tools/show_media.md"),object(json!({"title":s,"file":s,"url":s,"image":image,"svg":s,"graphviz":s,"mermaid":s,"falstad":s}),&[])),
+        ("show_media",include_str!("../../conversation-tools/show_media.md"),object(json!({"title":s,"file":s,"url":s,"image":image,"svg":s,"graphviz":s,"mermaid":s,"falstad":s,"drawingStyle":{"type":"string","enum":["classic","sketch"]}}),&[])),
         ("hide_media",include_str!("../../conversation-tools/hide_media.md"),object(json!({}),&[])),
     ].into_iter().map(|(name,description,parameters)|json!({"type":"function","name":name,"description":description.trim(),"parameters":parameters,"strict":false})).collect()
 }
