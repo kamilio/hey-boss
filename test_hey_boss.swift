@@ -7461,7 +7461,8 @@ func auditConversation(_ root: String) {
     try! Data(#"{"messages":[{"speaker":"You","text":"Circuit preview"}]}"#.utf8).write(to:saved)
     let ui = VoiceConversation(cli: ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"]!, saveURL: saved)
     ui.show(); ui.append("Show the RC filter", from: "You")
-    ui.event(["ConversationMedia":["kind":"Falstad", "title":"RC filter", "data":bytes.base64EncodedString()]])
+    let drawingStyle: [String:Any] = ["fontFamily":"Georgia", "ink":"#123456", "fill":"#abcdef", "paper":"#ffeedd", "strokeWidth":3, "roughness":1, "seed":42]
+    ui.event(["ConversationMedia":["kind":"Falstad", "title":"RC filter", "data":bytes.base64EncodedString(), "drawingStyle":drawingStyle]])
     func web(_ card: ConversationMediaView) async -> WKWebView {
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
@@ -7472,6 +7473,17 @@ func auditConversation(_ root: String) {
         fatalError("Native circuit did not render: " + card.title.stringValue)
     }
     let view = await web(ui.media)
+    func checkStyle(_ view: WKWebView) async {
+        let forwarded = try! await view.evaluateJavaScript("window.circuitDrawingStyle") as? NSDictionary
+        precondition(forwarded?.isEqual(to:drawingStyle) == true, "Native circuit forwards drawingStyle")
+        let rendered = try! await view.evaluateJavaScript("document.querySelector('#circuit').shadowRoot.querySelector('svg').outerHTML") as! String
+        precondition(rendered.contains("#123456") && rendered.contains("#ffeedd") && rendered.contains("Georgia"), "Native circuit mount applies drawingStyle: " + String(rendered.prefix(1600)))
+    }
+    await checkStyle(view)
+    let deck = ConversationSlideView(frame:NSRect(x:0,y:0,width:960,height:540))
+    _ = try! deck.load(JSONSerialization.data(withJSONObject:["markdown":"![Circuit](rc)", "assets":["rc":"data:application/x-falstad;base64," + bytes.base64EncodedString()], "drawingStyle":drawingStyle]))
+    let embedded = deck.subviews.compactMap { $0 as? ConversationMediaView }.first!
+    await checkStyle(await web(embedded))
     let svg = "document.querySelector('#circuit').shadowRoot.querySelector('svg').outerHTML"
     let first = try! await view.evaluateJavaScript(svg) as! String
     try! await Task.sleep(for: .milliseconds(250))
@@ -7486,7 +7498,9 @@ func auditConversation(_ root: String) {
     let visual = (state["visuals"] as! [[String:Any]]).last!
     let request = try! JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject:["action":"image","chat":state["chat"]!,"media":visual["id"]!,"preferSVG":true]))
     precondition(try! ui.phone(request)["falstad"] as? String == source, "Phone media keeps circuit source")
-    _ = await web(ui.caption.media)
+    precondition((visual["drawingStyle"] as? NSDictionary)?.isEqual(to:drawingStyle) == true)
+    precondition((try! ui.phone(request)["drawingStyle"] as? NSDictionary)?.isEqual(to:drawingStyle) == true)
+    await checkStyle(await web(ui.caption.media))
     let content = try! await SCShareableContent.currentProcess
     for (name,window) in [("native",ui.window as NSWindow),("caption",ui.caption.imagePanel as NSWindow)] {
         let filter = SCContentFilter(desktopIndependentWindow: content.windows.first { $0.windowID == UInt32(window.windowNumber) }!)
@@ -7499,6 +7513,7 @@ func auditConversation(_ root: String) {
     ui.window.orderOut(nil)
     let reopened = VoiceConversation(cli:ui.cli,saveURL:saved);reopened.show()
     let restored = await web(reopened.media)
+    await checkStyle(restored)
     let restoredSource = try! await restored.evaluateJavaScript("document.querySelector('#circuit').shadowRoot.querySelector('pre').textContent") as? String
     precondition(restoredSource == source, "Reopened chat restores the original source")
     reopened.window.close(); ui.window.close()
@@ -8888,9 +8903,35 @@ func auditSlideNarration(_ path: String) throws {
     func phone(_ chat: VoiceConversation, _ request: [String:Any] = ["action":"state"]) throws -> [String:Any] {
         try chat.phone(JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:request)))
     }
+    let drawingStyle: [String:Any] = ["fontFamily":"Georgia", "ink":"#123456", "fill":"#abcdef", "paper":"#ffeedd", "strokeWidth":3, "roughness":1, "seed":42]
+    let styled = ConversationSlideView(frame:NSRect(x:0,y:0,width:960,height:540))
+    func slidePNG(_ style: Any?) async throws -> Data {
+        var payload: [String:Any] = ["markdown":"# Styled title\n\nText with **bold** and `code`.\n\n> A quote", "assets":[:]]
+        payload["drawingStyle"] = style
+        _ = try styled.load(JSONSerialization.data(withJSONObject:payload))
+        return try await styled.png()
+    }
+    let unsafe: [String:Any] = ["fontFamily":"Georgia; color:red", "ink":"#fff", "paper":"</script>", "fill":"url(x)", "strokeWidth":true, "roughness":-1, "seed":Double.infinity]
+    precondition(DrawingStyle(unsafe)?.payload.isEmpty == true)
+    let decoded = try JSONDecoder().decode(DrawingStyle.self, from:Data(#"{"fontFamily":"</script>","paper":"red","strokeWidth":false}"#.utf8))
+    precondition(decoded.payload.isEmpty, "Persisted styles are validated again")
+    let classicPNG = try await slidePNG(nil)
+    let styledPNG = try await slidePNG(drawingStyle)
+    let paper = NSBitmapImageRep(data:styledPNG)!.colorAt(x:10,y:10)!.usingColorSpace(.sRGB)!
+    // The existing device-RGB PNG export converts through the display profile.
+    precondition(abs(paper.redComponent - 1) < 0.04 && abs(paper.greenComponent - 238.0/255) < 0.04 && abs(paper.blueComponent - 221.0/255) < 0.04, "Slide PNG uses drawingStyle paper")
+    let inkPNG = try await slidePNG(["ink":"#ff0000"])
+    let fillPNG = try await slidePNG(["fill":"#00ff00"])
+    precondition(inkPNG != classicPNG && fillPNG != classicPNG, "Slide ink and fill affect native rendering")
+    let fontPNG = try await slidePNG(["fontFamily":"Georgia"])
+    precondition(fontPNG != classicPNG, "Slide font override reaches native text rendering")
+    let invalidPNG = try await slidePNG(["fontFamily":"</script><script>alert(1)</script>", "ink":"url(https://bad.test)", "fill":12, "paper":"red; color: blue", "strokeWidth":-1])
+    precondition(invalidPNG == classicPNG, "Untrusted styles must retain classic appearance")
+    let resetPNG = try await slidePNG(nil)
+    precondition(resetPNG == classicPNG, "Loading a default deck clears prior style")
     let markdown = "# Introduction\n\n---\n\n# Timing\n\n- Playback\n- Pausing\n\nNotes: Private note."
-    let bundle = try JSONSerialization.data(withJSONObject:["markdown":markdown,"assets":[:]] as [String:Any])
-    var media: [String:Any] = ["kind":"Slides","title":"deck.md","data":bundle.base64EncodedString(),"id":"preview","action":"render","slide":2]
+    let bundle = try JSONSerialization.data(withJSONObject:["markdown":markdown,"assets":[:],"drawingStyle":drawingStyle] as [String:Any])
+    var media: [String:Any] = ["kind":"Slides","title":"deck.md","data":bundle.base64EncodedString(),"id":"preview","action":"render","slide":2,"drawingStyle":drawingStyle]
     ui.event(["ConversationMedia":media])
     for _ in 0..<100 {
         if try !Data(contentsOf:replies).isEmpty { break }
@@ -8910,6 +8951,10 @@ func auditSlideNarration(_ path: String) throws {
     let tall = try await portrait.png()
     let bitmap = NSBitmapImageRep(data:tall)!
     precondition(bitmap.pixelsHigh > bitmap.pixelsWide, "Tall graphics should get portrait previews even on wide screens")
+    _ = try portrait.load(JSONSerialization.data(withJSONObject:["markdown":"![Tall diagram](portrait.svg)","assets":images,"drawingStyle":drawingStyle] as [String:Any]))
+    let styledTall = NSBitmapImageRep(data:try await portrait.png())!
+    precondition(styledTall.pixelsWide == bitmap.pixelsWide && styledTall.pixelsHigh == bitmap.pixelsHigh)
+    precondition(styledTall.colorAt(x:styledTall.pixelsWide/2,y:styledTall.pixelsHigh/2) == bitmap.colorAt(x:bitmap.pixelsWide/2,y:bitmap.pixelsHigh/2), "Authored SVG pixels remain unchanged")
     let before = try phone(ui)
     precondition(before["slideState"] == nil && (before["visuals"] as! [Any]).isEmpty)
     media["action"] = "show"; media["id"] = "live"; media["slide"] = 1
@@ -8925,6 +8970,10 @@ func auditSlideNarration(_ path: String) throws {
     let download = try phone(ui, ["action":"attachment","chat":chat,"media":file["id"]!])
     precondition(download["data"] as? String == Data(markdown.utf8).base64EncodedString())
     let restored = VoiceConversation(cli:ui.cli, saveURL:library)
+    let restoredVisual = (try phone(restored)["visuals"] as! [[String:Any]]).last!
+    precondition((restoredVisual["drawingStyle"] as? NSDictionary)?.isEqual(to:drawingStyle) == true, "Phone metadata preserves drawingStyle after reload")
+    let restoredMedia = try phone(restored, ["action":"image","chat":chat,"media":id])
+    precondition((restoredMedia["drawingStyle"] as? NSDictionary)?.isEqual(to:drawingStyle) == true, "Phone media includes drawingStyle")
     let position = try phone(restored)["slideState"] as! [String:Any]
     precondition(position["index"] as? Int == 2 && position["highlight"] as? String == "s2-e2")
     restored.event(["ConversationMedia":["action":"hide","id":"hide"]])

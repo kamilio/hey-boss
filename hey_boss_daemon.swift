@@ -9134,9 +9134,9 @@ final class ConversationCaption: NSPanel {
         media.displaySlides(deck, title: title)
         arrange(); imagePanel.orderFrontRegardless()
     }
-    func showCircuit(_ bytes: Data, title: String) {
+    func showCircuit(_ bytes: Data, title: String, drawingStyle: DrawingStyle? = nil) {
         _ = imagePanel
-        media.displayCircuit(bytes, title: title)
+        media.displayCircuit(bytes, title: title, drawingStyle:drawingStyle)
         arrange(); imagePanel.orderFrontRegardless(); media.updateCircuitVisibility()
     }
     func hideMedia() {
@@ -9647,6 +9647,55 @@ private final class SVGTargetReader: NSObject, XMLParserDelegate {
     }
 }
 
+struct DrawingStyle: Codable, Equatable {
+    let fontFamily: String?
+    let ink: String?
+    let fill: String?
+    let paper: String?
+    let strokeWidth: Double?
+    let roughness: Double?
+    let seed: Double?
+
+    init?(_ value: Any?) {
+        guard let value = value as? [String:Any] else { return nil }
+        func text(_ key: String, _ pattern: String) -> String? {
+            guard let text = value[key] as? String, text.utf8.count <= 256,
+                  text.range(of:pattern, options:.regularExpression) != nil else { return nil }
+            return text
+        }
+        func number(_ key: String, _ range: ClosedRange<Double>) -> Double? {
+            guard let n = value[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite,
+                  range.contains(n.doubleValue) else { return nil }
+            return n.doubleValue
+        }
+        fontFamily = text("fontFamily", #"\A[A-Za-z0-9 -]+(?:,[A-Za-z0-9 -]+)*\z"#)
+        ink = text("ink", #"\A#[0-9a-fA-F]{6}\z"#)
+        fill = text("fill", #"\A#[0-9a-fA-F]{6}\z"#)
+        paper = text("paper", #"\A#[0-9a-fA-F]{6}\z"#)
+        strokeWidth = number("strokeWidth", 0...100)
+        roughness = number("roughness", 0...10)
+        seed = number("seed", 0...4294967295)
+    }
+    var payload: [String:Any] {
+        var value: [String:Any] = [:]
+        value["fontFamily"] = fontFamily; value["ink"] = ink; value["fill"] = fill; value["paper"] = paper
+        value["strokeWidth"] = strokeWidth; value["roughness"] = roughness; value["seed"] = seed
+        return value
+    }
+    private enum CodingKeys: String, CodingKey { case fontFamily, ink, fill, paper, strokeWidth, roughness, seed }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy:CodingKeys.self)
+        var value: [String:Any] = [:]
+        for key in [CodingKeys.fontFamily, .ink, .fill, .paper] { value[key.rawValue] = try? fields.decode(String.self, forKey:key) }
+        for key in [CodingKeys.strokeWidth, .roughness, .seed] { value[key.rawValue] = try? fields.decode(Double.self, forKey:key) }
+        self = DrawingStyle(value)!
+    }
+    static func color(_ hex: String?) -> NSColor? {
+        guard let hex, let rgb = UInt32(hex.dropFirst(), radix:16) else { return nil }
+        return NSColor(srgbRed:CGFloat((rgb >> 16) & 255)/255, green:CGFloat((rgb >> 8) & 255)/255, blue:CGFloat(rgb & 255)/255, alpha:1)
+    }
+}
+
 private struct VisualIndex {
     var elements: [[String]]
     var boxes: [String:[String:Any]] = [:]
@@ -9770,7 +9819,8 @@ final class ConversationSlideView: NSView {
     private let previous = NSButton(title: "Previous", target: nil, action: nil)
     private let next = NSButton(title: "Next", target: nil, action: nil)
     private let position = NSTextField(labelWithString: "")
-    private let ink = NSColor(srgbRed: 23 / 255, green: 34 / 255, blue: 57 / 255, alpha: 1)
+    private var drawingStyle: DrawingStyle?
+    private var ink: NSColor { DrawingStyle.color(drawingStyle?.ink) ?? NSColor(srgbRed: 23 / 255, green: 34 / 255, blue: 57 / 255, alpha: 1) }
     private let accent = NSColor(srgbRed: 79 / 255, green: 70 / 255, blue: 206 / 255, alpha: 1)
     var onSlide: ((Int) -> Void)?
     var slideCount: Int { slides.count }
@@ -9812,6 +9862,7 @@ final class ConversationSlideView: NSView {
         }
         let parsed = Self.parse(source)
         guard !parsed.isEmpty else { throw StorageError(description: "The slide deck is empty.") }
+        drawingStyle = DrawingStyle(payload["drawingStyle"])
         slides = parsed
         assets = payload["assets"] as? [String: String] ?? [:]
         current = 0; highlighted = nil; pointed = nil
@@ -9963,6 +10014,16 @@ final class ConversationSlideView: NSView {
             value = NSMutableAttributedString(attributedString: markdown(source, size: size, color: ink))
             if block.kind == "heading" { value.addAttribute(.font, value: NSFont.systemFont(ofSize: size, weight: .bold), range: NSRange(location: 0, length: value.length)) }
         }
+        if let family = drawingStyle?.fontFamily, block.kind != "code", block.kind != "table" {
+            let families = family.split(separator:",").map { $0.trimmingCharacters(in:.whitespaces) }
+            value.enumerateAttribute(.font, in:NSRange(location:0, length:value.length)) { attribute, range, _ in
+                guard let original = attribute as? NSFont,
+                      !original.fontDescriptor.symbolicTraits.contains(.monoSpace),
+                      let font = families.lazy.compactMap({ NSFont(name:$0, size:original.pointSize) }).first else { return }
+                let traits = NSFontManager.shared.traits(of:original).intersection([.boldFontMask, .italicFontMask])
+                value.addAttribute(.font, value:NSFontManager.shared.convert(font, toHaveTrait:traits), range:range)
+            }
+        }
         let paragraph = NSMutableParagraphStyle()
         paragraph.minimumLineHeight = size * (block.kind == "heading" ? (cover && block.level == 1 ? 1.05 : 1.15) : 1.4)
         paragraph.maximumLineHeight = paragraph.minimumLineHeight
@@ -10000,7 +10061,7 @@ final class ConversationSlideView: NSView {
                     let media = ConversationMediaView(frame: .zero)
                     media.cueRef = ref
                     media.close.isHidden = true; media.title.isHidden = true; media.kind.isHidden = true
-                    media.displayCircuit(bytes, title: block.source)
+                    media.displayCircuit(bytes, title: block.source, drawingStyle:drawingStyle)
                     item.media = media
                     addSubview(media)
                 } else if let image = NSImage(data: bytes), image.size.width > 0, image.size.height > 0 {
@@ -10098,7 +10159,7 @@ final class ConversationSlideView: NSView {
         NSGraphicsContext.restoreGraphicsState()
     }
     private func drawSlide(_ circuits: [String: NSImage] = [:]) {
-        NSColor(srgbRed: 250 / 255, green: 249 / 255, blue: 245 / 255, alpha: 1).setFill(); NSRect(origin:.zero, size:pageSize).fill()
+        (DrawingStyle.color(drawingStyle?.paper) ?? NSColor(srgbRed: 250 / 255, green: 249 / 255, blue: 245 / 255, alpha: 1)).setFill(); NSRect(origin:.zero, size:pageSize).fill()
         if slides.indices.contains(current), slides[current].blocks.first?.kind == "heading" {
             accent.setFill(); NSBezierPath(roundedRect: NSRect(x: contentOrigin.x, y: contentOrigin.y - 22, width: 42, height: 4), xRadius: 2, yRadius: 2).fill()
         }
@@ -10114,7 +10175,7 @@ final class ConversationSlideView: NSView {
                 let shape = NSBezierPath(roundedRect: item.rect.insetBy(dx: -8, dy: -5), xRadius: 8, yRadius: 8)
                 shape.fill(); NSColor(srgbRed: 155 / 255, green: 148 / 255, blue: 235 / 255, alpha: 1).setStroke(); shape.lineWidth = 2; shape.stroke()
             } else if block.kind == "code" || block.kind == "blockquote" {
-                NSColor(srgbRed: 0.95, green: 0.96, blue: 0.98, alpha: 1).setFill()
+                (DrawingStyle.color(drawingStyle?.fill) ?? NSColor(srgbRed: 0.95, green: 0.96, blue: 0.98, alpha: 1)).setFill()
                 NSBezierPath(roundedRect: item.rect, xRadius: 8, yRadius: 8).fill()
             }
             if let image = item.image ?? circuits[item.ref] {
@@ -10360,7 +10421,7 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
         guard circuitActive != active else { return }; circuitActive = active
         circuit.evaluateJavaScript("window.circuitPreview?.setActive(\(active))")
     }
-    func displayCircuit(_ bytes: Data, title: String) {
+    func displayCircuit(_ bytes: Data, title: String, drawingStyle: DrawingStyle? = nil) {
         clear()
         self.title.stringValue = title; self.title.toolTip = title; kind.stringValue = "FALSTAD  /  CIRCUIT"
         guard let url = DesktopApplication.resources.url(forResource: "circuits", withExtension: "js"),
@@ -10371,11 +10432,12 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
         web.setValue(false, forKey: "drawsBackground"); addSubview(web); viewport.isHidden = true
         addSubview(marks)
         let safeScript = script.replacingOccurrences(of: "</script", with: "<\\/script", options: .caseInsensitive)
+        let styleJSON = drawingStyle.flatMap { try? JSONSerialization.data(withJSONObject:$0.payload) }.map { String(decoding:$0, as:UTF8.self) } ?? "null"
         web.loadHTMLString("""
             <meta name="viewport" content="width=device-width,initial-scale=1">
             <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
             <style>html,body{margin:0;background:transparent}#circuit{padding:8px}</style><div id="circuit"></div>
-            <script>window.circuitSource='\(bytes.base64EncodedString())';</script><script>\(safeScript)</script>
+            <script>window.circuitSource='\(bytes.base64EncodedString())';window.circuitDrawingStyle=\(styleJSON);</script><script>\(safeScript)</script>
             """, baseURL: nil)
         isHidden = false; needsLayout = true
     }
@@ -10422,7 +10484,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private(set) var window = ConversationWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 740), styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
     private var titleField = NSTextField(labelWithString: "New Conversation")
     private(set) var media = ConversationMediaView()
-    private struct Visual: Codable, Equatable { let id: UUID; let afterMessage: Int; let title: String; let kind: String; var cardHeight: CGFloat? = nil; var targets: Data? = nil }
+    private struct Visual: Codable, Equatable { let id: UUID; let afterMessage: Int; let title: String; let kind: String; var cardHeight: CGFloat? = nil; var targets: Data? = nil; var drawingStyle: DrawingStyle? = nil }
     // Keep at most one write and one set of invalidations per subscriber.
     private final class PhoneWatch {
         let chat, session: UUID?
@@ -11656,19 +11718,23 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     return row
                 }
                 result["visuals"] = visuals.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
-                    ["at":$0.afterMessage, "id":$0.id.uuidString,"title":$0.title,"kind":$0.kind] as [String:Any]
+                    var row: [String:Any] = ["at":$0.afterMessage, "id":$0.id.uuidString,"title":$0.title,"kind":$0.kind]
+                    row["drawingStyle"] = $0.drawingStyle?.payload
+                    return row
                 }
             }
             return result
         }
         if p.action == "image", p.chat == selected, let id = p.media, let visual = visuals.first(where: { $0.id == id }) {
             let bytes = try Data(contentsOf: visualDirectory.appendingPathComponent(id.uuidString))
-            if visual.kind == "Slides" { return ["slides":bytes.base64EncodedString()] }
-            if visual.kind == "Falstad" { return ["falstad":String(decoding: bytes, as: UTF8.self)] }
-            if visual.kind != "Image", p.preferSVG == true { return ["svg":bytes.base64EncodedString()] }
+            var result: [String:Any] = [:]
+            result["drawingStyle"] = visual.drawingStyle?.payload
+            if visual.kind == "Slides" { result["slides"] = bytes.base64EncodedString(); return result }
+            if visual.kind == "Falstad" { result["falstad"] = String(decoding:bytes, as:UTF8.self); return result }
+            if visual.kind != "Image", p.preferSVG == true { result["svg"] = bytes.base64EncodedString(); return result }
             guard let image = NSImage(data: bytes), let tiff = image.tiffRepresentation,
                   let png = NSBitmapImageRep(data:tiff)?.representation(using:.png,properties:[:]) else { throw StorageError(description:"Image unavailable.") }
-            var result = ["png":png.base64EncodedString()]
+            result["png"] = png.base64EncodedString()
             if visual.kind != "Image" { result["svg"] = bytes.base64EncodedString() }
             return result
         }
@@ -13168,7 +13234,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         if let deck = restoredDeck, slideState?["id"] as? String == visual.id.uuidString {
             restoredDeck = nil; card.displaySlides(deck, title: visual.title); return
         }
-        if visual.kind == "Falstad", let bytes { card.displayCircuit(bytes, title: visual.title); return }
+        if visual.kind == "Falstad", let bytes { card.displayCircuit(bytes, title: visual.title, drawingStyle:visual.drawingStyle); return }
         if let image, let bytes {
             display(card, image, visual.kind == "Image" ? nil : bytes.base64EncodedString())
         } else {
@@ -13194,7 +13260,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                             catch { card.title.stringValue = error.localizedDescription }
                             return
                         }
-                        if visual.kind == "Falstad", let data { card.displayCircuit(data, title: visual.title); return }
+                        if visual.kind == "Falstad", let data { card.displayCircuit(data, title: visual.title, drawingStyle:visual.drawingStyle); return }
                         guard let data, let image = NSImage(data: data) else {
                             card.title.stringValue = "Image unavailable: " + visual.title; return
                         }
@@ -13238,7 +13304,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return ["images":[png.base64EncodedString()],"output":VisualIndex(single,[[single]],targets).description(page:1)]
         } else {
             let type = kind == "Falstad" ? "application/x-falstad" : "image/svg+xml"
-            bundle = try JSONSerialization.data(withJSONObject:["markdown":"![Diagram](embed)", "assets":["embed":"data:\(type);base64," + encoded]])
+            var payload: [String:Any] = ["markdown":"![Diagram](embed)", "assets":["embed":"data:\(type);base64," + encoded]]
+            payload["drawingStyle"] = DrawingStyle(data["drawingStyle"])?.payload
+            bundle = try JSONSerialization.data(withJSONObject:payload)
         }
         let snapshot = try deck.load(bundle)
         let requested = data["slide"] as? Int
@@ -13281,6 +13349,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let size = image?.size ?? deck?.frame.size ?? NSSize(width: 640, height: 340)
         let targets = data["targets"] as? [String:[[String:Any]]] ?? ConversationSlideView.targets(data)
         var visual = Visual(id: UUID(), afterMessage: messages.count, title: title, kind: kind, cardHeight: min(440, max(170, size.height * (kind == "Mermaid" ? 1.4 : 1) + 94)))
+        visual.drawingStyle = DrawingStyle(data["drawingStyle"])
         try FileManager.default.createDirectory(at: visualDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = visualDirectory.appendingPathComponent(visual.id.uuidString)
         try bytes.write(to: url, options: .atomic)
@@ -13320,7 +13389,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             _ = try floating.load(bytes)
             floating.cue(["index":page]); floating.onSlide = deck.onSlide
             caption.showSlides(floating, title:title)
-        } else { caption.showCircuit(bytes, title: title) }
+        } else { caption.showCircuit(bytes, title: title, drawingStyle:visual.drawingStyle) }
         revealLatest()
     }
     func event(_ envelope: [String:Any]) {
