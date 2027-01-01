@@ -72,12 +72,12 @@ const server=http.createServer((req,res)=>{
         await page.evaluate(slides=>media.show({kind:'Slides',id:'reset-style'},{slides}),encode(styled));
         assert.deepEqual(await slideAppearance(),classic,'Style must not leak to the next deck');
         assert.deepEqual(await headingTypography(),classicHeading,'Custom typography must not leak to the next deck');
-        // Custom-font decks must fit wide tables as well as tall text, including after reflow.
+        // Classic and custom-font decks must fit wide tables, including after phone reflow.
         const columns=Array.from({length:24},(_,i)=>'Column '+i);
-        const typography={drawingStyle,markdown:'# Café 世界 👩🏽‍💻 — typography\n\n'+[columns,columns.map(()=> '---'),columns.map(()=> 'Wrapped bounds')].map(row=>'| '+row.join(' | ')+' |').join('\n')};
-        for(const [width,height] of [[1200,800],[390,844],[844,390]]) {
+        const typography={markdown:'# Café 世界 👩🏽‍💻 — typography\n\n'+[columns,columns.map(()=> '---'),columns.map(()=> 'Wrapped bounds')].map(row=>'| '+row.join(' | ')+' |').join('\n')};
+        for(const style of [undefined,drawingStyle]) for(const [width,height] of [[1200,800],[390,844],[844,390]]) {
           await page.setViewportSize({width,height});
-          await page.evaluate(slides=>media.show({kind:'Slides',id:'font-bounds'},{slides}),encode(typography));
+          await page.evaluate(slides=>media.show({kind:'Slides',id:'font-bounds'},{slides}),encode({...typography,drawingStyle:style}));
           await page.evaluate(()=>media.setActive(true));
           assert.equal(await page.evaluate(()=>{
             const canvas=document.querySelector('.slide-canvas').getBoundingClientRect();
@@ -85,7 +85,7 @@ const server=http.createServer((req,res)=>{
               const bounds=element.getBoundingClientRect();
               return bounds.left>=canvas.left-1 && bounds.right<=canvas.right+1 && bounds.top>=canvas.top-1 && bounds.bottom<=canvas.bottom+1;
             });
-          }),true,'Custom-font text and table bounds must remain inside the slide');
+          }),true,`${name} ${style?'custom':'classic'} ${width}×${height}: text and table bounds must remain inside the slide`);
         }
         await page.setViewportSize({width:1200,height:800});
         // An offscreen WKWebView must resolve without animation frames or image loads.

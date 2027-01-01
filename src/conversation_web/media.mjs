@@ -63,12 +63,10 @@ window.HeyBossMedia = {
         deck.canvas.style.transform=`translate(-50%, -50%) scale(${Math.max(0,scale)})`;
         const content=deck.pages[deck.index-1]?.firstElementChild;
         if(content) {
-          if(deck.host.classList.contains('slide-custom-font')) {
-            // Measure wrapped content in both directions; wide tables can exceed the text column.
-            const overflow=Math.max(0,content.scrollWidth-content.offsetWidth);
-            const fit=Math.min(1,(height-84)/(Math.max(content.offsetHeight,content.scrollHeight) || height),content.offsetWidth/(content.scrollWidth || 1));
-            content.style.transform=`translateY(-50%) scale(${fit}) translateX(${-overflow/2}px)`;
-          } else content.style.transform=`translateY(-50%) scale(${Math.min(1,(height-84)/(content.offsetHeight || height))})`;
+          // Measure wrapped content in both directions; wide tables can exceed the text column.
+          const overflow=Math.max(0,content.scrollWidth-content.offsetWidth);
+          const fit=Math.min(1,(height-84)/(Math.max(content.offsetHeight,content.scrollHeight) || height),content.offsetWidth/(content.scrollWidth || 1));
+          content.style.transform=`translateY(-50%) scale(${fit}) translateX(${-overflow/2}px)`;
         }
         layoutCues();return;
       }
