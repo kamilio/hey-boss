@@ -1,4 +1,5 @@
 import {mountCircuit} from 'circuit-runtime';
+import {createDrawingStyle,defaultStyle} from "diagram-style";
 
 const style=new CSSStyleSheet();
 style.replaceSync(`
@@ -22,7 +23,8 @@ new MutationObserver(()=>{
 document.addEventListener('visibilitychange',()=>{for(const preview of previews.values())preview.update();});
 dark.addEventListener('change',()=>{for(const preview of previews.values())preview.render();});
 
-function mount(root,source){
+function mount(root,source,options){
+  const drawingStyle=options ? createDrawingStyle(options) : defaultStyle;
   previews.get(root)?.dispose();
   const shadow=root.shadowRoot || root.attachShadow({mode:'open'});
   shadow.adoptedStyleSheets=[style];
@@ -61,7 +63,7 @@ function mount(root,source){
       circuit?.dispose();circuit=null;stage.replaceChildren();
       try{
         if(new TextEncoder().encode(source).length>1024*1024)throw Error('Circuit exceeds the size limit.');
-        circuit=mountCircuit(stage,source,{theme:dark.matches?'dark':'light',paused:true});
+        circuit=mountCircuit(stage,source,{theme:dark.matches?'dark':'light',paused:true,drawingStyle});
         shadow.querySelector('[role=alert]').textContent='';play.disabled=false;preview.update();drawMarks();
       }catch(error){
         stage.replaceChildren();shadow.querySelector('[role=alert]').textContent=error.message;
@@ -106,5 +108,5 @@ function mountMarkdown(root){
 window.HeyBossCircuits={mount,mountMarkdown};
 if(window.circuitSource){
   const source=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(window.circuitSource),c=>c.charCodeAt(0)));
-  window.circuitPreview=mount(document.getElementById('circuit'),source);
+  window.circuitPreview=mount(document.getElementById('circuit'),source,window.circuitDrawingStyle);
 }

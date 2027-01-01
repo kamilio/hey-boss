@@ -245,8 +245,8 @@ window.HeyBossMedia = {
       if(drawingStyle && typeof drawingStyle==='object' && !Array.isArray(drawingStyle)) {
         for(const key of ['ink','fill','paper'])if(typeof drawingStyle[key]==='string' && /^#[\da-f]{6}$/i.test(drawingStyle[key]))host.style.setProperty('--slide-'+key,drawingStyle[key]);
         const font=drawingStyle.fontFamily;
-        if(typeof font==='string' && font.length<=160 && /^[a-z\d ,\-]+$/i.test(font) && CSS.supports('font-family',font))host.style.setProperty('--slide-font',font);
-        if(Number.isFinite(drawingStyle.strokeWidth) && drawingStyle.strokeWidth>0 && drawingStyle.strokeWidth<=20)host.style.setProperty('--slide-stroke',drawingStyle.strokeWidth+'px');
+        if(typeof font==='string' && font.length<=256 && /^[a-z\d ,\-]+$/i.test(font) && CSS.supports('font-family',font))host.style.setProperty('--slide-font',font);
+        if(Number.isFinite(drawingStyle.strokeWidth) && drawingStyle.strokeWidth>=0 && drawingStyle.strokeWidth<=100)host.style.setProperty('--slide-stroke',drawingStyle.strokeWidth+'px');
       }
       host.innerHTML='<div class="slide-viewport"><div class="slide-canvas"></div></div><nav class="slide-navigation" aria-label="Slide navigation"><button type="button" aria-label="Previous slide">‹</button><span role="status" aria-live="polite"></span><button type="button" aria-label="Next slide">›</button></nav>';
       const canvas=host.querySelector('.slide-canvas'),pages=[],refs=new Map(),snapshot=[];

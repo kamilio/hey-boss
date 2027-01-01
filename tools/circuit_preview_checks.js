@@ -96,6 +96,18 @@ const server=http.createServer((req,res)=>{
         const host=document.createElement('div');host.id='pan-circuit';host.style.width='300px';document.body.prepend(host);
         window.panPreview=HeyBossCircuits.mount(host,source+'\nr 1000 1000 1100 1000 0 1000');
       },source);
+      await page.evaluate(source=>{
+        const host=document.createElement('div');host.id='sketch-circuit';document.body.prepend(host);
+        window.sketchPreview=HeyBossCircuits.mount(host,source,{fontFamily:'Georgia',ink:'#123456',paper:'#ffeedd',fill:'#abcdef',roughness:1.2,seed:7});
+      },source);
+      const sketch=page.locator('#sketch-circuit svg[role=img]').first();
+      for(const colorScheme of ['light','dark']){
+        await page.emulateMedia({colorScheme});
+        await page.waitForTimeout(200);
+        const svg=await sketch.evaluate(el=>el.outerHTML);
+        for(const token of ['Georgia','#123456','#ffeedd','#abcdef',' Q ','data-element='])assert(svg.includes(token),colorScheme+' '+token);
+      }
+      await page.evaluate(()=>{sketchPreview.dispose();document.querySelector('#sketch-circuit').remove();});
       const pan=page.locator('#pan-circuit');await pan.getByRole('button',{name:'Actual size',exact:true}).click();
       const panResult=await page.evaluate(()=>{
         const shadow=document.querySelector('#pan-circuit').shadowRoot,stage=shadow.querySelector('.stage');
