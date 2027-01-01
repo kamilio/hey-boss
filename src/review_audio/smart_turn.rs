@@ -24,8 +24,9 @@ impl SmartTurn {
         let (jobs, rx) = mpsc::sync_channel::<(u64, Vec<f32>)>(1);
         let (tx, scores) = mpsc::channel();
         thread::spawn(move || -> Option<()> {
-            // A warmed microphone in an idle window never loads the model.
+            // Speech onset wakes this worker before the first pause.
             let mut job = rx.recv().ok()?;
+            let loading = std::time::Instant::now();
             let session = || -> Result<Session, Box<dyn std::error::Error>> {
                 ort::init_from(resources.join("../Frameworks/libonnxruntime.dylib"))?.commit();
                 Ok(Session::builder()?
@@ -40,8 +41,13 @@ impl SmartTurn {
                     return None;
                 }
             };
+            eprintln!("Smart Turn ready in {}ms", loading.elapsed().as_millis());
             loop {
                 let (generation, samples) = job;
+                if samples.is_empty() {
+                    job = rx.recv().ok()?;
+                    continue;
+                }
                 let score =
                     Tensor::from_array(([1usize, 80, 800], features(&samples))).and_then(|x| {
                         Ok(session.run(ort::inputs![x])?[0]
@@ -76,6 +82,8 @@ impl SmartTurn {
         self.second = None;
         self.generation += 1;
         self.checks = 0;
+        // An empty job warms the model without treating loading as a prediction.
+        let _ = self.jobs.try_send((self.generation, Vec::new()));
     }
     pub(super) fn buffer(&mut self, frame: [i16; 320]) {
         if self.frames.len() == 400 {
@@ -97,13 +105,14 @@ impl SmartTurn {
         let old_policy = replay == Some(false);
         let mut queued = false;
         self.buffer(frame);
-        if speech {
+        if speech && quiet == 0 {
             self.voiced_frames += 1;
             self.first = None;
             self.second = None;
             self.generation += 1;
             self.checks = 0;
-        } else if self.voiced_frames >= if old_policy { 45 } else { 8 }
+        } else if !speech
+            && self.voiced_frames >= if old_policy { 45 } else { 8 }
             && self.checks < if old_policy { 1 } else { 2 }
             && (self.checks == 0 || self.first.is_some())
             && quiet >= 20 + self.checks * 20
@@ -258,6 +267,44 @@ mod tests {
     }
 
     #[test]
+    fn speech_start_warms_the_model_before_the_first_pause() {
+        let (mut detector, requests, _) = detector();
+        detector.clear();
+        let (_, samples) = requests.try_recv().expect("warm the model at speech onset");
+        assert!(samples.is_empty());
+        assert_eq!(detector.checks, 0, "warming is not a completion prediction");
+    }
+
+    #[test]
+    fn rejected_noise_does_not_discard_an_unfinished_thought() {
+        let (mut detector, requests, results) = detector();
+        for _ in 0..100 {
+            detector.push([0; 320], true, 0);
+        }
+        for quiet in 1..=50 {
+            assert!(!detector.push([0; 320], false, quiet));
+            if let Ok((generation, _)) = requests.try_recv() {
+                results.send((generation, 0.01)).unwrap();
+            }
+        }
+        assert!(detector.continuing());
+        for _ in 0..7 {
+            assert!(!detector.push([0; 320], true, 50));
+        }
+        assert!(
+            detector.continuing(),
+            "a rejected burst must not shorten the thinking pause"
+        );
+        assert!(!detector.push([0; 320], false, 58));
+        assert!(detector.continuing());
+        detector.push([0; 320], true, 0);
+        assert!(
+            !detector.continuing(),
+            "confirmed resumed speech invalidates the old prediction"
+        );
+    }
+
+    #[test]
     fn stable_confidence_shortens_only_complete_pauses() {
         for (voiced, first, second, endpoint) in [
             (125, 0.999, 0.995, Some(45)),
@@ -393,5 +440,25 @@ mod tests {
         let (generation, _) = requests.try_recv().unwrap();
         results.send((generation, 0.99)).unwrap();
         assert!(detector.push([0; 320], false, 81));
+    }
+    #[test]
+    fn unavailable_or_invalid_scores_leave_silence_in_charge() {
+        let (mut detector, requests, results) = detector();
+        for _ in 0..100 {
+            detector.push([0; 320], true, 0);
+        }
+        for quiet in 1..=20 {
+            assert!(!detector.push([0; 320], false, quiet));
+        }
+        let (generation, _) = requests.try_recv().unwrap();
+        for score in [f32::NAN, f32::INFINITY] {
+            results.send((generation, score)).unwrap();
+        }
+        drop(requests);
+        drop(results);
+        for quiet in 21..=175 {
+            assert!(!detector.push([0; 320], false, quiet));
+            assert!(!detector.continuing());
+        }
     }
 }
