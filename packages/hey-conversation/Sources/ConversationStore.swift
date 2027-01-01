@@ -28,6 +28,7 @@ struct Snapshot: Decodable {
     struct Tool: Decodable { var at: Int; var label: String; var state: String; var detail: String }
     var tools: [Tool]?
     var chat: String
+    var voiceStamp: Int?
     var voice: Voice
     var revision: Int
     var messages: [Message]?
@@ -614,7 +615,6 @@ final class ConversationStore {
         }
         if action == "interrupt", snapshot?.voice.interrupt != true && snapshot?.interruptLabel == nil { return }
         if action == "pause", snapshot?.canPause != true { return }
-        if action == "finish", phase != "recording" { return }
         if action == "mute" {
             guard voiceOn || voiceStarting else { return }
             var serverMuted = microphoneMuted
@@ -796,6 +796,7 @@ final class ConversationStore {
                 let (pcm, input) = try pendingMute == nil ? engine.microphone.take(maxBytes: inputBytes) : (Data(), 0)
                 var fields: [String: Any] = ["chat": chat, "session": id, "generation": position.generation, "played": position.played, "received": position.received, "playbackMilliseconds": 1500]
                 if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString(); fields["input"] = input }
+                fields["voiceStamp"] = snapshot?.voiceStamp
                 let response = try await call("exchange", fields)
                 guard !Task.isCancelled, sessionID == id, audio === engine else { return }
                 if response["ended"] as? Bool == true {
@@ -804,6 +805,14 @@ final class ConversationStore {
                 }
                 guard let acknowledged = response["input"] as? Int else { throw ConversationError("Your Mac couldn’t confirm the audio. Start voice again.") }
                 try engine.microphone.acknowledge(acknowledged)
+                // Use the existing audio exchange to refresh on turn boundaries
+                // without waiting for the next 450 ms poll or blocking audio.
+                if let delta = response["voiceState"] as? [String: Any],
+                   let voice = delta["voice"] as? [String: Any],
+                   let phase = voice["phase"] as? String, phase != snapshot?.voice.phase,
+                   let stamp = delta["voiceStamp"] as? Int, stamp > (snapshot?.voiceStamp ?? -1) {
+                    Task { await self.refresh() }
+                }
                 let recovered = try await engine.recoverIfNeeded()
                 guard !Task.isCancelled, sessionID == id, audio === engine else { return }
                 if !recovered {

@@ -528,62 +528,45 @@ struct ConversationView: View {
     }
 
     private var composerControls: some View {
-        VStack(spacing: 4) {
-            if !voiceActive || store.phase == "recording" || store.snapshot?.canCancel == true || (store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false) {
-                HStack(spacing: 8) {
-                    if !voiceActive {
-                        icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
-                            .accessibilityIdentifier("startVoice")
-                    }
-                    if voiceActive && store.phase == "recording" {
-                        Button { Task { await store.action("finish") } } label: {
-                            Text("Send voice").padding(.horizontal, 8).frame(minHeight: 44)
-                        }.accessibilityLabel("Send voice message")
-                    }
-                    if store.snapshot?.canCancel == true {
-                        Button { Task { await store.action("cancel") } } label: {
-                            Text("Stop reply").padding(.horizontal, 8).frame(minHeight: 44)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
-                        icon("Resume queued messages", "tray.and.arrow.up") { Task { await store.resumeQueue() } }.disabled(store.busy)
-                    }
-                    if !voiceActive {
-                        Button { Task { await store.send() } } label: {
-                            Image(systemName: "arrow.up.circle.fill").font(.system(size: 27)).frame(width: 44, height: 44)
-                        }.foregroundStyle(ConversationColors.text)
-                            .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil).accessibilityLabel("Send message")
-                    }
-                }.buttonStyle(ConversationButtonStyle()).foregroundStyle(ConversationColors.muted)
-            }
+        HStack(spacing: 4) {
             if voiceActive {
-                let horizontal = verticalSizeClass == .compact && !dynamicTypeSize.isAccessibilitySize
-                let layout = horizontal ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 4))
-                layout {
-                    VoiceIndicator(store: store).frame(minHeight: 32)
-                    if horizontal { Spacer(minLength: 0) }
-                    voiceButtons
-                }.frame(maxWidth: .infinity)
+                voiceButtons
+            } else {
+                icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
+                    .accessibilityIdentifier("startVoice")
+                if store.snapshot?.canCancel == true {
+                    icon("Stop reply", "stop.fill") { Task { await store.action("cancel") } }
+                }
+                Spacer(minLength: 0)
             }
-        }
+            if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
+                icon("Resume queued messages", "tray.and.arrow.up") { Task { await store.resumeQueue() } }.disabled(store.busy)
+            }
+            if !voiceActive {
+                Button { Task { await store.send() } } label: {
+                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 32)).frame(width: 44, height: 44)
+                }.buttonStyle(.plain).accessibilityLabel("Send message").foregroundStyle(ConversationColors.accent)
+                    .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil)
+            }
+        }.foregroundStyle(ConversationColors.muted)
     }
 
     private var voiceButtons: some View {
-        let layout = dynamicTypeSize >= .accessibility3 && verticalSizeClass != .compact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
-        return layout {
-            Button { Task { await store.action("mute") } } label: {
-                Text(store.microphoneMuted ? "Unmute" : "Mute")
-                    .fixedSize().padding(.horizontal, 16).frame(minWidth: 88, minHeight: 44)
-                    .background(ConversationColors.accentSoft, in: Capsule())
-            }.accessibilityLabel(store.microphoneMuted ? "Unmute microphone" : "Mute microphone")
-                .accessibilityIdentifier("muteVoice")
-            Button { store.endVoice() } label: {
-                Text("End").fixedSize().padding(.horizontal, 16).frame(minWidth: 80, minHeight: 44)
-                    .background(ConversationColors.surface, in: Capsule())
-            }.foregroundStyle(ConversationColors.danger).accessibilityLabel("End voice").accessibilityIdentifier("endVoice")
-        }.font(.body.weight(.medium)).buttonStyle(ConversationButtonStyle())
-            .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 4) {
+            icon(store.microphoneMuted ? "Unmute microphone" : "Mute microphone", store.microphoneMuted ? "mic.slash.fill" : "mic.fill") {
+                Task { await store.action("mute") }
+            }.foregroundStyle(store.microphoneMuted ? ConversationColors.danger : ConversationColors.active)
+                .background(ConversationColors.surface, in: Circle()).accessibilityIdentifier("muteVoice")
+            VoiceIndicator(store: store)
+            Spacer(minLength: 0)
+            if store.snapshot?.canCancel == true && store.snapshot?.approval == nil {
+                icon("Stop reply", "stop.fill") { Task { await store.action("cancel") } }
+                    .foregroundStyle(ConversationColors.text).background(ConversationColors.surface, in: Circle())
+            }
+            icon("End voice", "phone.down.fill") { store.endVoice() }
+                .foregroundStyle(ConversationColors.danger).background(ConversationColors.danger.opacity(0.12), in: Circle())
+                .accessibilityIdentifier("endVoice")
+        }
     }
 
     private var history: some View {
@@ -803,9 +786,8 @@ private struct VoiceIndicator: View {
     }
     var body: some View {
         if !title.isEmpty {
-            HStack(spacing: 14) {
-                HStack(spacing: 10) {
-                    Image(systemName: capturing ? "mic.fill" : "mic.slash")
+            HStack(spacing: 7) {
+                Group {
                     if capturing, let microphone = store.microphone {
                         VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
                     } else {
@@ -823,7 +805,7 @@ private struct VoiceIndicator: View {
                         else { ProgressView().tint(ConversationColors.text) }
                     }.frame(width: 20, height: 24).foregroundStyle(ConversationColors.text)
                 }
-            }.font(.callout).dynamicTypeSize(.medium).padding(.horizontal, 16).frame(height: 48)
+            }.font(.callout).dynamicTypeSize(.medium).padding(.horizontal, 8).frame(height: 44)
                 .background(ConversationColors.surface, in: Capsule())
                 .overlay(Capsule().strokeBorder(ConversationColors.line, lineWidth: 0.5))
                 .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityIdentifier("voiceTitle")
