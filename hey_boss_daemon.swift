@@ -8889,21 +8889,22 @@ struct ConversationTitle { var title: String }
 @available(macOS 26, *)
 final class ConversationMeter: NSButton {
     private(set) var phase = VoiceConversation.Phase.idle
-    private var paused = false, muted = false
+    private var paused = false, muted = false, microphone = false, processing = false
     private var heights = Array(repeating: CGFloat(4), count: 11)
     private var lastSample: TimeInterval = 0
     private lazy var width = widthAnchor.constraint(equalToConstant: 36)
     private let glass = NSGlassEffectView()
     private let face = NSView()
-    private let mark = CAShapeLayer(), wave = CAShapeLayer(), rim = CAShapeLayer()
+    private let mark = CAShapeLayer(), wave = CAShapeLayer(), rim = CAShapeLayer(), reply = CALayer(), divider = CALayer()
     override init(frame: NSRect) {
         super.init(frame: frame)
         title = ""; isBordered = false; focusRingType = .exterior
         glass.style = .clear; glass.cornerRadius = 8; glass.contentView = face
         glass.frame = bounds; glass.autoresizingMask = [.width, .height]; addSubview(glass)
         face.wantsLayer = true
-        for layer in [mark, wave, rim] { face.layer?.addSublayer(layer) }
-        rim.fillColor = nil; rim.lineWidth = 1
+        for layer in [mark, wave, rim, reply, divider] { face.layer?.addSublayer(layer) }
+        rim.fillColor = nil; rim.lineWidth = 2; rim.lineCap = .round
+        glass.layer?.masksToBounds = true
         width.isActive = true
         setAccessibilityElement(true); setAccessibilityRole(.button)
     }
@@ -8912,24 +8913,27 @@ final class ConversationMeter: NSButton {
     override func highlight(_ flag: Bool) {
         super.highlight(flag); glass.alphaValue = flag ? 0.65 : 1
     }
-    func show(_ next: VoiceConversation.Phase, paused: Bool = false, muted: Bool = false) {
-        guard next != phase || self.paused != paused || self.muted != muted else { return }
-        self.paused = paused; self.muted = muted
-        phase = next; heights = Array(repeating: 4, count: 11)
-        let expanded = (next == .listening || next == .recording) && !paused && !muted
+    func show(_ next: VoiceConversation.Phase, microphone: Bool, processing: Bool, paused: Bool = false, muted: Bool = false) {
+        guard next != phase || self.paused != paused || self.muted != muted || self.microphone != microphone || self.processing != processing else { return }
+        if self.microphone != microphone || self.muted != muted { heights = Array(repeating: 4, count: 11) }
+        self.paused = paused; self.muted = muted; self.microphone = microphone; self.processing = processing
+        phase = next
+        let responding = processing || next == .speaking || paused
         let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         NSAnimationContext.runAnimationGroup { context in
             context.duration = motion ? 0.18 : 0
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
-            width.animator().constant = expanded ? 64 : 36
+            width.animator().constant = microphone ? (responding ? 146 : 104) : 36
         }
-        rim.removeAnimation(forKey: "breathe")
-        rim.isHidden = paused || ![.starting, .decoding, .thinking].contains(next)
-        if !rim.isHidden && motion {
-            let pulse = CABasicAnimation(keyPath: "opacity")
-            pulse.fromValue = 0.35; pulse.toValue = 1; pulse.duration = 0.95
-            pulse.autoreverses = true; pulse.repeatCount = .infinity
-            rim.add(pulse, forKey: "breathe")
+        glass.cornerRadius = microphone ? 18 : 8
+        if processing && motion {
+            if rim.animation(forKey: "thinking") == nil {
+                let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+                spin.fromValue = 0; spin.toValue = Double.pi * 2; spin.duration = 1.1; spin.repeatCount = .infinity
+                rim.add(spin, forKey: "thinking")
+            }
+        } else {
+            rim.removeAnimation(forKey: "thinking")
         }
         needsLayout = true
     }
@@ -8948,36 +8952,45 @@ final class ConversationMeter: NSButton {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsLayout = true }
     override func layout() {
         super.layout()
-        let expanded = (phase == .listening || phase == .recording) && !paused && !muted
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        // Hey Talk's glass control: three-bar identity, teal capture, indigo processing rim.
-        let rgb = expanded ? (dark ? 0x80cfca : 0x168179) : (dark ? 0xa1afff : 0x4655b5)
+        let rgb = microphone && !muted ? (dark ? 0x80cfca : 0x168179) : (dark ? 0xa1afff : 0x4655b5)
         let ink = NSColor(srgbRed: CGFloat(rgb >> 16)/255, green: CGFloat(rgb >> 8 & 255)/255, blue: CGFloat(rgb & 255)/255, alpha: 1)
-        let mid = bounds.midY, x = bounds.midX
+        let mid = bounds.midY, x = microphone ? CGFloat(20) : bounds.midX
         let logo = CGMutablePath(), bars = CGMutablePath()
-        let symbol = paused ? "pause.fill" : muted ? "mic.slash" : phase == .speaking ? "speaker.wave.2.fill" : nil
+        let symbol = microphone ? (muted ? "mic.slash" : "mic.fill") : paused ? "pause.fill" : phase == .speaking ? "speaker.wave.2.fill" : nil
         if let symbol, let speaker = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
             mark.contents = speaker.withSymbolConfiguration(.init(paletteColors: [ink]))?.cgImage(forProposedRect: nil, context: nil, hints: nil)
             mark.contentsGravity = .resizeAspect
-        } else if !expanded {
+        } else if !processing {
             mark.contents = nil
             for (dx, h): (CGFloat, CGFloat) in [(-5, 6), (0, 14), (5, 9)] {
                 logo.addRoundedRect(in: CGRect(x: x + dx - 1, y: mid - h/2, width: 2, height: h), cornerWidth: 1, cornerHeight: 1)
             }
         }
-        if expanded {
+        if microphone {
             for (i,h) in heights.enumerated() {
-                bars.addRoundedRect(in: CGRect(x: 6 + CGFloat(i)*5, y: mid-h/2, width: 2, height: h), cornerWidth: 1, cornerHeight: 1)
+                let height = muted ? 4 : h
+                bars.addRoundedRect(in: CGRect(x: 40 + CGFloat(i)*5, y: mid-height/2, width: 2, height: height), cornerWidth: 1, cornerHeight: 1)
             }
         }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         if symbol == nil { mark.contents = nil }
         mark.frame = symbol != nil ? CGRect(x: x-9, y: mid-9, width: 18, height: 18) : bounds
         mark.path = logo; mark.fillColor = ink.cgColor
-        wave.path = bars; wave.fillColor = ink.withAlphaComponent(phase == .listening ? 0.5 : 1).cgColor
-        rim.isHidden = paused || ![.starting, .thinking, .decoding].contains(phase)
-        rim.path = CGPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), cornerWidth: mid-1, cornerHeight: mid-1, transform: nil)
-        rim.strokeColor = ink.withAlphaComponent(0.7).cgColor
+        wave.path = bars; wave.fillColor = ink.withAlphaComponent(muted ? 0.35 : 1).cgColor
+        let responding = processing || phase == .speaking || paused
+        divider.isHidden = !microphone || !responding
+        divider.frame = CGRect(x: 104, y: mid-10, width: 1, height: 20)
+        divider.backgroundColor = NSColor.separatorColor.cgColor
+        let replyX = microphone ? bounds.width - 21 : bounds.midX
+        reply.frame = CGRect(x: replyX-9, y: mid-9, width: 18, height: 18)
+        reply.isHidden = !microphone || processing || !responding
+        reply.contents = NSImage(systemSymbolName: paused ? "pause.fill" : "speaker.wave.2.fill", accessibilityDescription: nil)?.withSymbolConfiguration(.init(paletteColors: [.labelColor]))?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        reply.contentsGravity = .resizeAspect
+        rim.isHidden = !processing
+        rim.bounds = CGRect(x: 0, y: 0, width: 18, height: 18); rim.position = CGPoint(x: replyX, y: mid)
+        let arc = CGMutablePath(); arc.addArc(center: CGPoint(x: 9, y: 9), radius: 7, startAngle: 0, endAngle: .pi * 1.5, clockwise: false)
+        rim.path = arc; rim.strokeColor = NSColor.labelColor.cgColor
         CATransaction.commit()
     }
 }
@@ -12130,7 +12143,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             watchT3()
             DispatchQueue.main.async { [weak self] in self?.deliverT3Update() }
         }
-        meter.show(next, paused: playbackPaused, muted: micMuted)
+        meter.show(next, microphone: audio?.stopped == false, processing: voiceProcessing, paused: playbackPaused, muted: micMuted)
         let voiceAction = voiceStatus["action"] as! String
         meter.isEnabled = true
         status.isHidden = next != .idle || ["Ready", "Voice off", "Microphone off", "Reply stopped"].contains(message)
@@ -12144,6 +12157,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         welcome.isHidden = !turns.arrangedSubviews.isEmpty || next != .idle
         if next == .idle { sessions?.retire(self) }
+    }
+    private var voiceProcessing: Bool {
+        pauseID == nil && approvalSheet == nil && !playbackPaused &&
+            ([.starting, .decoding, .thinking].contains(phase) || (heldReply && !turnDone))
     }
     var voiceStatus: [String: Any] {
         if pauseID != nil {
@@ -12162,6 +12179,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         var result: [String: Any] = ["active": window.isKeyWindow || phase != .idle, "phase": phase.rawValue,
                 "microphone": !micMuted && (phase == .starting || (audio != nil && audio?.stopped == false)),
+                "processing": voiceProcessing,
                 "approval": approvalSheet != nil,
                 "message": approvalSheet == nil ? (playbackPaused ? "Paused" : label) : "Needs approval", "detail": status.stringValue, "action": action, "interrupt": canListenNext && approvalSheet == nil]
         if restoreError == nil, !micMuted, audio != nil {
@@ -12265,7 +12283,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         updateBackgroundEscape()
         updateWaiting()
-        meter.show(phase, paused: playbackPaused, muted: micMuted)
+        meter.show(phase, microphone: audio?.stopped == false, processing: voiceProcessing, paused: playbackPaused, muted: micMuted)
         meter.isEnabled = pauseID == nil && (phase == .idle || phase == .starting || phase == .recording)
         endVoice.isHidden = pauseID != nil || (audio == nil && phase != .starting)
         muteMic.isHidden = pauseID != nil || audio == nil || audio?.stopped == true || phase == .starting

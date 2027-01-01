@@ -28,6 +28,7 @@ let deferIdleState=false, verifyDelay=false;
 const verifyingReplies=[];
 let deferActions=false, deferLifecycle=false, holdSend=false;
 let replyControls=false, decoding=false, silentPlayback=false, rejectMute=false, legacyMuteAck=false;
+let recordingWhileThinking=false;
 let approval=null;
 const approvalDecisions=[];
 const attachmentData=readFileSync(resolve(root,'Tests/attachment.md'));
@@ -91,6 +92,8 @@ async function handler(req,res) {
     if('holdSend'in input)holdSend=input.holdSend;
     if(input.reset){replyControls=false;decoding=false;silentPlayback=false;pendingStart=false;lostStart=false;startRequests.length=0;}
     if('decoding'in input){decoding=input.decoding;revision++;}
+    if(input.reset)recordingWhileThinking=false;
+    if('recordingWhileThinking'in input){recordingWhileThinking=input.recordingWhileThinking;revision++;}
     if('silentPlayback'in input){silentPlayback=input.silentPlayback;played=0;outputSent=0;}
     if(input.reset){rejectMute=false;legacyMuteAck=false;}
     if('rejectMute'in input)rejectMute=input.rejectMute;
@@ -225,6 +228,7 @@ async function handler(req,res) {
       if(p.revision!==revision)state.tools=(chat.tools||[]).filter(tool=>tool.at>=start&&tool.at<=end);
       if(replyControls&&session)Object.assign(state,{voice:{phase:'speaking',message:'Speaking',interrupt:true},canCancel:true,turn:'fixture-turn',interruptLabel:'Speak now'});
       if(decoding&&session)state.voice={phase:'decoding',message:'Transcribing'};
+      if(recordingWhileThinking&&session)state.voice={phase:'recording',message:'Recording',processing:true};
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);
     }

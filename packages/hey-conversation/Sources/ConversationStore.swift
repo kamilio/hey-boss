@@ -21,6 +21,7 @@ struct Snapshot: Decodable {
         var message: String
         var interrupt: Bool?
         var listeningPaused: Bool?
+        var processing: Bool?
     }
     struct Model: Decodable, Identifiable { var id: String; var name: String }
     struct Approval: Decodable { var id: String; var text: String }

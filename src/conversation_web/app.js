@@ -157,19 +157,29 @@ function connection() {
   $('send').ariaLabel='Send message'; $('send').setAttribute('aria-description',sendLabel); $('send').title=sendLabel;
   const phase=$('talk').dataset.phase || 'idle', v=snapshot?.voice;
   const streaming=phase==='thinking' && snapshot?.canCancel && ['Hey Boss','Codex'].includes($('messages').querySelector('article:last-of-type')?.speaker);
-  // Match the dictation overlay's symbol precedence and processing indicator.
   const muted=!!v?.listeningPaused || $('talk').hasAttribute('data-muted');
   const paused=!!v?.playbackPaused || $('talk').hasAttribute('data-paused');
+  const duet=!!voice;
+  const capturing=duet && !voice.muted && !voice.interrupted && !voice.full && voice.ctx.state==='running' && voice.track.getAudioTracks().some(track=>track.readyState==='live' && !track.muted);
+  const processing=!!starting || connected && !voice?.disconnected && !v?.approval && !paused && (v?.processing ?? ['starting','decoding','thinking'].includes(phase));
   const icon=v?.approval ? 'approval' : muted ? 'muted' : paused ? 'pause' :
     ['Listening paused','Microphone muted'].includes(v?.message) || phase==='idle' ? 'muted' :
     v?.message==='Paused' ? 'pause' : phase==='speaking' ? 'speaker' : ['listening','recording'].includes(phase) ? 'mic' : 'thinking';
-  $('voiceState').querySelector('use').setAttribute('href','#i-'+icon);
+  $('voiceState').querySelector('use').setAttribute('href','#i-'+(duet ? capturing ? 'mic' : 'muted' : icon));
+  $('replyState').querySelector('use').setAttribute('href','#i-'+(v?.approval ? 'approval' : paused ? 'pause' : phase==='speaking' ? 'speaker' : 'thinking'));
   $('talk').dataset.icon=icon;
-  $('talk').toggleAttribute('data-busy',['starting','decoding','thinking'].includes(phase) && !v?.approval && !paused);
+  $('talk').toggleAttribute('data-duet',duet);
+  $('talk').toggleAttribute('data-capturing',capturing);
+  $('talk').toggleAttribute('data-reply',!!processing || !!v?.approval || paused || phase==='speaking');
+  $('talk').toggleAttribute('data-busy',!!processing);
   if(connected && !voice?.disconnected && !snapshot?.voice.approval) {
     const label=$('talk').hasAttribute('data-paused') ? 'Paused' : $('talk').hasAttribute('data-muted') ? 'Muted' : streaming ? 'Streaming reply' :
       starting ? 'Starting voice' : phase==='idle' ? snapshot.voice.detail || 'Ready' : snapshot?.voice.message || ({starting:'Starting voice',listening:'Listening',recording:'Recording',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking',paused:'Paused'})[phase];
     if(label)text($('status'),label);
+    if(duet && (processing || phase==='speaking')) {
+      const replyLabel=paused ? 'Paused' : phase==='speaking' ? 'Speaking' : phase==='decoding' ? 'Transcribing' : starting ? 'Starting voice' : streaming ? 'Streaming reply' : 'Thinking';
+      text($('status'),(capturing ? phase==='recording' ? 'Recording' : 'Listening' : 'Microphone inactive')+' · '+replyLabel);
+    }
   }
   const symbol=voice?.disconnected || connected===false ? 'offline' : 'thinking';
   $('statusBadge').querySelector('use').setAttribute('href','#i-'+symbol);

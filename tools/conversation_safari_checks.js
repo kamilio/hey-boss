@@ -80,7 +80,8 @@ async (page,fixture={}) => {
     }
     if (p.action === "state") Object.assign(r, {
       chat, mine:active, voice:{phase:active ? phase:"idle", message:phase, interrupt:phase==='speaking' && !approval, approval:!!approval,
-        listeningPaused:active && ['listening','recording'].includes(phase) ? muted : undefined},
+        listeningPaused:active && ['listening','recording'].includes(phase) ? muted : undefined,
+        processing:active && !paused && !approval && (['starting','decoding','thinking'].includes(phase) || held && phase==='recording')},
       heading:"Work with Codex", hint:"Folder conversation", placeholder:"Message Codex…",
       paused, muted, approval, interruptLabel, canPause:active && !approval && (held || ['thinking','speaking'].includes(phase)),
       canCancel:active && (held || ['thinking','speaking'].includes(phase)), passage:phase==='speaking'?'A spoken reply':'', spoken:2,
@@ -233,9 +234,9 @@ async (page,fixture={}) => {
       await page.setViewportSize({width,height});
       for(const maximized of [false,true]) {
         if(maximized)await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
-        for(const state of ['starting','listening','recording','decoding','thinking','speaking','paused','muted','held','approval','muted-recording','paused-muted','approval-muted']) {
-          phase=['paused','muted','approval','paused-muted','approval-muted'].includes(state)?'speaking':state==='held'?'listening':state==='muted-recording'?'recording':state;
-          paused=['paused','held','paused-muted'].includes(state); muted=state.includes('muted'); held=state==='held';
+        for(const state of ['starting','listening','recording','recording-thinking','decoding','thinking','speaking','paused','muted','held','approval','muted-recording','paused-muted','approval-muted']) {
+          phase=['paused','muted','approval','paused-muted','approval-muted'].includes(state)?'speaking':state==='held'?'listening':['muted-recording','recording-thinking'].includes(state)?'recording':state;
+          paused=['paused','held','paused-muted'].includes(state); muted=state.includes('muted'); held=['held','recording-thinking'].includes(state);
           approval=state.startsWith('approval')?{id:'layout',text:'Allow this action?'}:null;
           await page.evaluate(()=>refresh());
           await page.locator('#draft').fill(state==='recording'?'First line\nA longer follow-up question\nThird line':'');
@@ -251,13 +252,17 @@ async (page,fixture={}) => {
             }
             if($('send').disabled!==!$('draft').value.trim())return 'empty send';
             if(snapshot.paused && $('pause').ariaLabel!=='Resume reply')return 'missing resume';
-            const expected={starting:'thinking',decoding:'thinking',thinking:'thinking',listening:'mic',recording:'mic',held:'mic',speaking:'speaker',paused:'pause',muted:'muted',approval:'approval','muted-recording':'muted','paused-muted':'muted','approval-muted':'approval'}[state];
-            const visible=['starting','decoding','thinking'].includes(state)?$('processing'):$('voiceState');
-            if($('voiceState').querySelector('use').getAttribute('href')!=='#i-'+expected)return 'wrong dictation symbol';
+            const expected={starting:'thinking',decoding:'thinking',thinking:'thinking',listening:'mic',recording:'mic','recording-thinking':'mic',held:'mic',speaking:'speaker',paused:'pause',muted:'muted',approval:'approval','muted-recording':'muted','paused-muted':'muted','approval-muted':'approval'}[state];
+            const processing=['starting','decoding','thinking','recording-thinking'].includes(state);
+            const visible=$('voiceState');
+            const reply=state.startsWith('approval')?'approval':['paused','paused-muted'].includes(state)?'pause':['speaking','muted'].includes(state)?'speaker':'thinking';
+            if($('replyState').querySelector('use').getAttribute('href')!=='#i-'+reply)return 'microphone state replaced the reply symbol';
             const symbol={thinking:'hourglass',mic:'mic.fill',speaker:'speaker.wave.2.fill',pause:'pause.fill',muted:'mic.slash',approval:'hand.raised.fill'}[expected];
             if($('i-'+expected).dataset.nativeSymbol!==symbol)return 'status does not use the dictation app’s AppKit artwork';
             if(!visible.checkVisibility() || visible.getBoundingClientRect().width<16)return 'missing status icon';
-            if($('levels').checkVisibility()!==['recording','muted-recording'].includes(state))return 'wrong waveform state';
+            if(!$('levels').checkVisibility())return 'microphone waveform disappeared during '+state;
+            if($('processing').checkVisibility()!==processing)return 'thinking indicator lost its independent state';
+            if(state==='recording-thinking' && !$('status').textContent.includes('Thinking'))return 'combined status inaccessible';
             if(state==='muted-recording' && getComputedStyle($('levels')).opacity!=='.35' && getComputedStyle($('levels')).opacity!=='0.35')return 'muted waveform must dim';
             if($('voice-label').getBoundingClientRect().width>1)return 'visible activity label';
             if(!$('status').textContent || !$('talk').title.includes($('status').textContent))return 'missing accessible status';
@@ -542,6 +547,7 @@ async (page,fixture={}) => {
   await page.waitForFunction(()=>!voice.disconnected);
   if(!paused || await page.evaluate(()=>voice.nodes.size))throw Error('Reconnect resumed a manually paused reply');
   await page.getByRole("button",{name:"Resume reply"}).click();
+  await page.getByRole("button",{name:"Pause reply",exact:true}).waitFor();
   if (paused || await page.locator('#caption b').textContent()!=='A ') throw Error("Playback controls or spoken caption lost their place");
   await page.getByRole("button",{name:"Speak now",exact:true}).waitFor();
   interruptLabel='Skip reading';

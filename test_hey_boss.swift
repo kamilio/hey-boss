@@ -5949,11 +5949,34 @@ func auditMutedInterruption(_ path: String) throws {
     let opening = Data(repeating: 17, count: 640)
     chat.receive(.pcm(opening))
     precondition(chat.phase == .recording && chat.recording == opening)
+    precondition(chat.voiceStatus["microphone"] as? Bool == true && chat.voiceStatus["processing"] as? Bool == true,
+                 "Recording an interruption must preserve both Duet activity signals")
+    chat.window.setContentSize(NSSize(width: 410, height: 600)); chat.window.orderFront(nil)
+    for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+        chat.window.appearance = NSAppearance(named: appearance)
+        chat.window.contentView!.layoutSubtreeIfNeeded()
+        var captured = false
+        Task { @MainActor in
+            try! await Task.sleep(for: .milliseconds(250))
+            precondition(chat.meter.bounds.width == 146, "Duet needs room for both activity indicators")
+            let windows = try! await SCShareableContent.currentProcess.windows
+            let filter = SCContentFilter(desktopIndependentWindow: windows.first { $0.windowID == UInt32(chat.window.windowNumber) }!)
+            let config = SCStreamConfiguration(); config.showsCursor = false; config.ignoreShadowsSingleWindow = true
+            config.width = Int(chat.window.frame.width); config.height = Int(chat.window.frame.height)
+            let image = try! await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            try! NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent("duet-\(appearance.rawValue).png"))
+            captured = true
+        }
+        while !captured { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+    chat.window.orderOut(nil)
     let held = try exchange()
     precondition(held["paused"] as? Bool == true)
     chat.setListeningPaused(true)
     precondition(audio.inputMuted && chat.recording == nil && chat.phase == .thinking,
                  "Mute must leave the held reply free to continue without sending the interruption")
+    precondition(chat.voiceStatus["microphone"] as? Bool == false && chat.voiceStatus["processing"] as? Bool == true,
+                 "Muting the microphone must not hide thinking")
     let resumed = try exchange()
     precondition(resumed["paused"] as? Bool == false && (resumed["pcm"] as? String)?.isEmpty == false,
                  "Reply PCM must still reach the muted phone")
@@ -8629,7 +8652,7 @@ func auditNotebook(_ path: String) {
     precondition(chat.audio === audio && !audio.stopped && chat.rows.map(\.stringValue) == messages && chat.input.stringValue == "Keep this draft")
     chat.listenForNextTurn(); chat.receive(.began)
     precondition(chat.phase == .recording && chat.pauseReply.isHidden && chat.meter.isEnabled)
-    chat.state(.listening, "Listening"); chat.toggleMute()
+    chat.toggleMute(); chat.state(.listening, "Listening")
     precondition(audio.inputMuted && chat.muteMic.accessibilityLabel() == "Resume listening")
     chat.toggleMute()
     chat.window.orderFront(nil)

@@ -794,26 +794,45 @@ private struct ConversationButtonStyle: ButtonStyle {
 
 private struct VoiceIndicator: View {
     var store: ConversationStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var capturing: Bool { store.captureRunning && !store.microphoneMuted }
+    private var processing: Bool {
+        store.voiceOn && (store.snapshot?.voice.processing ?? ["decoding", "thinking"].contains(store.snapshot?.voice.phase ?? ""))
+    }
     private var title: String {
         if store.playbackRunning { return "Speaking" }
-        if store.voiceOn, ["decoding", "thinking"].contains(store.snapshot?.voice.phase ?? "") { return "Processing" }
+        if processing { return "Processing" }
         if store.voiceOn, store.snapshot?.voice.phase == "speaking" { return "Preparing reply" }
         if capturing { return store.voiceOn && store.snapshot?.voice.phase == "recording" ? "Recording" : "Listening" }
-        return ""
+        return store.microphoneMuted ? "Microphone muted" : ""
     }
     var body: some View {
         if !title.isEmpty {
-            HStack(spacing: 8) {
-                if capturing, let microphone = store.microphone {
-                    VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
-                } else if store.playbackRunning {
-                    Image(systemName: "speaker.wave.2").accessibilityHidden(true)
+            HStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    Image(systemName: capturing ? "mic.fill" : "mic.slash")
+                    if capturing, let microphone = store.microphone {
+                        VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
+                    } else {
+                        HStack(spacing: 3) {
+                            ForEach(0..<11) { _ in Capsule().frame(width: 2, height: 4) }
+                        }.frame(width: 54, height: 24)
+                    }
+                }.foregroundStyle(capturing ? ConversationColors.active : ConversationColors.muted)
+                if processing || store.playbackRunning || store.snapshot?.voice.phase == "speaking" {
+                    Rectangle().fill(ConversationColors.line).frame(width: 1, height: 22)
+                    Group {
+                        if store.playbackRunning { Image(systemName: "speaker.wave.2") }
+                        else if store.snapshot?.paused == true { Image(systemName: "pause.fill") }
+                        else if reduceMotion { Image(systemName: "hourglass") }
+                        else { ProgressView().tint(ConversationColors.text) }
+                    }.frame(width: 20, height: 24).foregroundStyle(ConversationColors.text)
                 }
-                Text(title).fixedSize(horizontal: false, vertical: true)
-            }.foregroundStyle(ConversationColors.active).font(.callout)
-                .frame(minHeight: 32)
+            }.font(.callout).padding(.horizontal, 16).frame(height: 48)
+                .background(ConversationColors.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(ConversationColors.line, lineWidth: 0.5))
                 .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityIdentifier("voiceTitle")
+                .accessibilityValue(capturing ? "Microphone active" : "Microphone inactive")
         }
     }
 }
