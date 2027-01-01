@@ -10026,6 +10026,13 @@ final class ConversationSlideView: NSView {
         }
         let paragraph = NSMutableParagraphStyle()
         paragraph.minimumLineHeight = size * (block.kind == "heading" ? (cover && block.level == 1 ? 1.05 : 1.15) : 1.4)
+        if drawingStyle?.fontFamily != nil {
+            let layout = NSLayoutManager()
+            value.enumerateAttribute(.font, in: NSRange(location: 0, length: value.length)) { attribute, _, _ in
+                guard let font = attribute as? NSFont else { return }
+                paragraph.minimumLineHeight = max(paragraph.minimumLineHeight, layout.defaultLineHeight(for: font))
+            }
+        }
         paragraph.maximumLineHeight = paragraph.minimumLineHeight
         paragraph.lineBreakMode = .byWordWrapping
         if block.kind == "listitem" { paragraph.headIndent = 28 }
