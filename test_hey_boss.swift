@@ -7403,7 +7403,41 @@ func auditContinuousRecording(_ root: String) {
         chat.stop("Done")
         try! ConversationPronunciation.remove(chat.selected)
     }
-    print("PASS continuous recording: byte-exact chunks, live tail and exact endpoints")
+    for (name, count, succeeded) in [("zero-pcm", 0, false), ("completed", limit, true), ("two-completed", 2 * limit, true),
+                                      ("failed", limit, false), ("two-failed", 2 * limit, false)] {
+        let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: URL(fileURLWithPath: root).appendingPathComponent(name + "/current.json"))
+        let audio = ReviewAudio()
+        chat.audio = audio; chat.state(.listening, "Listening")
+        // Hold recognition while delivering PCM, then simulate chunks completing before disconnect.
+        chat.transcriptionID = UUID()
+        chat.receive(.began)
+        if count > 0 { chat.receive(.pcm(Data(input.prefix(count)))) }
+        precondition(chat.phase == .recording && chat.recording == Data() && chat.rows.isEmpty)
+        precondition(chat.recordedClips.count == count / limit)
+        for (index, clip) in chat.recordedClips.enumerated() {
+            let text = "Completed chunk \(index + 1)."
+            ConversationPronunciation.finish(clip.2, chat: chat.selected, transcript: succeeded ? text : nil, status: succeeded ? "complete" : "failed")
+            if succeeded { chat.transcripts.append(text) }
+            else { chat.append("Fixture transcription failed", from: "Conversation") }
+        }
+        chat.recordedClips.removeAll(); chat.transcriptionID = nil
+        chat.voiceFailed("Fixture microphone disconnected")
+        precondition(audio.stopped && chat.audio == nil && chat.recording == nil && chat.transcriptionID == nil)
+        precondition(chat.phase == (succeeded ? .thinking : .idle), "\(name): disconnect must preserve synchronous finalization")
+        precondition(chat.status.stringValue == (succeeded ? "Thinking…" : "Microphone off"), "\(name): disconnect must preserve the final status")
+        let sent = chat.conversationHistory.filter { $0["role"] == "user" }
+        precondition(sent.count == (succeeded ? 1 : 0), "\(name): only successful transcription should submit a turn")
+        if succeeded {
+            precondition(sent[0]["content"] == (1...(count / limit)).map { "Completed chunk \($0)." }.joined(separator: "\n"))
+        } else {
+            precondition(chat.rows.count == count / limit, "\(name): retain transcription failures without an empty user turn")
+        }
+        chat.voiceFailed("Repeated disconnect")
+        precondition(chat.phase == (succeeded ? .thinking : .idle) && chat.conversationHistory.filter { $0["role"] == "user" }.count == sent.count)
+        chat.stop("Done")
+        try! ConversationPronunciation.remove(chat.selected)
+    }
+    print("PASS continuous recording: byte-exact chunks, live tail, exact endpoints and synchronous disconnect completion")
 }
 
 @available(macOS 26, *)

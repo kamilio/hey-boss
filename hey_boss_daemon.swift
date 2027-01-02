@@ -16211,10 +16211,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             stopSpokenReplies(); speakReplies = false; status.stringValue = message; updateComposerActions(); return
         }
         if phase == .decoding || phase == .recording {
-            audio.stop()
-            if phase == .recording { endRecording("microphone disconnected") }
-            self.audio = nil
+            let wasRecording = phase == .recording
+            audio.stop(); self.audio = nil
             state(.decoding, "Microphone off · Finishing transcription…")
+            if wasRecording { endRecording("microphone disconnected") }
         } else if answering || heldReply {
             interruptPlayback(); audio.stop(); self.audio = nil
             heldReply = false
