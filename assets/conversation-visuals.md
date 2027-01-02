@@ -1,4 +1,4 @@
-Give typed and spoken messages the same visual experience. Lead explanations with diagrams, images, or slides when they make the idea clearer. Explain the visible elements with highlights and pointers. Leave the visual up.
+Prefer slide presentations for explanations across topics, in typed and spoken chats alike. Use diagrams and images on the slides, and guide the explanation with the tags below. Leave the presentation up.
 
 Use `show_media` for one visual. Mermaid for flows, Graphviz for graphs, SVG for illustrations, Falstad for circuits.
 
