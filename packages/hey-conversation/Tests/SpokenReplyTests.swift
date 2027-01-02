@@ -112,16 +112,42 @@ final class SpokenReplyTests: XCTestCase {
         XCTAssertEqual(SiriRequests.shared.pending.count, 2)
         await store.connect(try await fixtureProfile()); store.foreground(false)
         if store.speakReplies { store.toggleSpeakReplies() }
-        store.draft = "Keep my unfinished draft"
+        let snapshot = store.snapshot
+        store.snapshot = nil
         await store.handleSiriRequest()
+        XCTAssertEqual(SiriRequests.shared.pending.count, 2, "Wait for the selected chat snapshot.")
+        store.snapshot = snapshot; store.busy = true
+        await store.handleSiriRequest()
+        XCTAssertEqual(SiriRequests.shared.pending.count, 2, "Do not consume requests during another chat action.")
+        store.busy = false
+        store.draft = "Keep my unfinished draft"
+        let chat = try XCTUnwrap(store.saved.chat)
+        try await store.importAttachment(Data("Unsent private draft attachment".utf8), name: "Draft.txt", type: "text/plain", chat: chat, origin: store.saved.origin)
+        let file = try XCTUnwrap(store.draftAttachments.first)
+        _ = try await fixture(["holdSend": true])
+        let first = Task { await store.handleSiriRequest() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var pending = try await fixture()
+        while (pending["pendingActions"] as? [[String: Any]])?.contains(where: { $0["action"] as? String == "send" }) != true,
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20)); pending = try await fixture()
+        }
+        XCTAssertTrue(store.handlingSiri)
+        await store.handleSiriRequest()
+        XCTAssertEqual(SiriRequests.shared.pending.count, 1, "A reentrant readiness update must not consume another request.")
+        _ = try await fixture(["releaseActions": true])
+        await first.value
         await store.handleSiriRequest()
         await store.handleSiriRequest()
         XCTAssertTrue(SiriRequests.shared.pending.isEmpty)
         XCTAssertEqual(store.draft, "Keep my unfinished draft")
+        XCTAssertEqual(store.draftAttachments, [file])
+        XCTAssertTrue(store.messages.filter { $0.speaker == "You" }.allSatisfy { $0.files?.isEmpty != false })
         XCTAssertFalse(store.handlingSiri)
         let status = try await fixture()
         XCTAssertEqual(status["delivered"] as? Int, 2)
         XCTAssertEqual(status["inputBytes"] as? Int, 0)
+        XCTAssertEqual((status["uploadRequests"] as? [Any])?.count, 0, "Siri must not upload the composer's attachments.")
         await store.disconnect()
     }
 }
