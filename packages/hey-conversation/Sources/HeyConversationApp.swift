@@ -53,8 +53,8 @@ struct HeyConversationApp: App {
                     screenOrientation = orientation
                     Task { await store.refresh() }
                 }
-                .onChange(of: siriReady, initial: true) { _, ready in
-                    if ready { Task { await store.handleSiriRequest() } }
+                .onChange(of: siriReady ? SiriRequests.shared.pending.first?.id : nil, initial: true) { _, request in
+                    if request != nil { Task { await store.handleSiriRequest() } }
                 }
                 .onChange(of: scenePhase) { _, phase in store.foreground(phase == .active) }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
