@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 import CoreTransferable
 
 func conversationImportData(_ url: URL) throws -> Data {
+    var url = url
+    url.removeAllCachedResourceValues()
     let access = url.startAccessingSecurityScopedResource()
     defer { if access { url.stopAccessingSecurityScopedResource() } }
     let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])

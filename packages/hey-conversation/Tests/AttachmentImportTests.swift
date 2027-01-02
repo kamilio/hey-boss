@@ -64,6 +64,7 @@ final class AttachmentImportTests: XCTestCase {
         XCTAssertEqual(reloaded.saved.draftFiles?[source], [file])
         await reloaded.select(source)
         reloaded.foreground(false)
+        _ = try await fixture(["offline": true])
         reloaded.connected = false
         await reloaded.send()
         let queued = try XCTUnwrap(reloaded.saved.outbox.first)
@@ -78,6 +79,7 @@ final class AttachmentImportTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
         await relaunched.disconnect()
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        _ = try await fixture(["offline": false])
     }
 
     @MainActor func testImportCapturesOriginalChatAndRejectsChangedAccount() async throws {
