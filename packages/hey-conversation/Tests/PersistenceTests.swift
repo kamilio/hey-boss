@@ -17,6 +17,17 @@ final class PersistenceTests: XCTestCase {
         ]))
         XCTAssertEqual(store.suggestedMessage?.text, "Fix it and test reconnecting.")
         XCTAssertTrue(store.draft.isEmpty)
+        for whitespace in [" ", "\n", "\t"] {
+            store.draft = whitespace
+            XCTAssertNil(store.suggestedMessage, "Whitespace must never submit an invisible placeholder.")
+        }
+        store.draft = ""
+        store.snapshot?.voice.phase = "thinking"
+        XCTAssertNil(store.suggestedMessage, "Locked generation is not idle even when canCancel is absent.")
+        store.snapshot?.voice.phase = "idle"
+        store.snapshot?.paused = true
+        XCTAssertNil(store.suggestedMessage)
+        store.snapshot?.paused = false
         store.draft = "My own message"
         XCTAssertNil(store.suggestedMessage)
         store.draft = ""
@@ -37,6 +48,130 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(store.suggestedMessage?.text, "Show me the test.")
         store.saved.chat = "another-chat"
         XCTAssertNil(store.suggestedMessage)
+    }
+
+    @MainActor func testPendingSendQueueAndEmptyCompletionKeepHonestProgress() async throws {
+        _ = try await fixture(["reset": true, "holdReply": true])
+        try Connection.profile(await fixtureProfile()).save()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh(); store.speakReplies = false
+        store.draft = "Keep working until I stop."
+        await store.send()
+        XCTAssertEqual(store.responseStatus, "Sending…", "Durable save must immediately show progress before a request starts.")
+        XCTAssertFalse(store.replyActive, "An unconfirmed send cannot Stop an unknown turn.")
+        let first = try XCTUnwrap(store.saved.outbox.first)
+        try await waitForConversation(store) { store.saved.outbox.isEmpty && store.replyActive }
+        XCTAssertEqual(store.snapshot?.turn, first.id)
+        XCTAssertEqual(store.responseStatus, "Thinking…")
+        _ = try await fixture(["streamReply": true, "toolActivity": true])
+        await store.refresh()
+        XCTAssertEqual(store.responseStatus, "Working…")
+        _ = try await fixture(["completeTools": true])
+        await store.refresh()
+        XCTAssertEqual(store.responseStatus, "Thinking…", "A preamble and completed tool do not finish the turn.")
+        store.draft = "Do this next."
+        await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty && store.snapshot?.queue?.count == 1 }
+        XCTAssertEqual(store.snapshot?.turn, first.id, "Queue must preserve the active turn.")
+        let status = try await fixture()
+        XCTAssertEqual((status["sendRequests"] as? [[String: String]])?.map { $0["action"] }, ["queue", "queue"])
+        await store.action("cancel")
+        XCTAssertFalse(store.replyActive)
+        XCTAssertTrue(store.snapshot?.queuePaused == true)
+        XCTAssertNil(store.responseStatus)
+        await store.resumeQueue()
+        try await waitForConversation(store) { store.snapshot?.queue?.isEmpty == true }
+        XCTAssertEqual(store.messages.filter { $0.text == "Do this next." }.count, 1)
+        _ = try await fixture(["holdReply": true])
+        store.draft = "A reply can finish without text."
+        await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty && store.replyActive }
+        _ = try await fixture(["finishReply": true])
+        await store.refresh()
+        XCTAssertNil(store.responseStatus, "An empty completed turn must clear pending Thinking.")
+    }
+
+    @MainActor func testMalformedReceiptRetainsSameIDAndOtherChatsStillDrain() async throws {
+        _ = try await fixture(["reset": true, "malformedAck": true])
+        try Connection.profile(await fixtureProfile()).save()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh(); store.speakReplies = false
+        let firstChat = try XCTUnwrap(store.saved.chat)
+        store.draft = "Do not duplicate a malformed acknowledgement."
+        await store.send()
+        let firstID = try XCTUnwrap(store.saved.outbox.first?.id)
+        try await waitForConversation(store) { store.saved.outbox.first?.error != nil }
+        XCTAssertTrue(store.saved.outbox.first?.error?.contains("didn’t confirm") == true)
+        XCTAssertNil(store.responseStatus)
+        _ = try await fixture(["rejectedChat": firstChat])
+        await store.retryMessage(firstID)
+        try await waitForConversation(store) { store.saved.outbox.first?.error?.contains("repair") == true }
+        await store.select(nil)
+        store.draft = "This chat must still deliver."
+        await store.send()
+        try await waitForConversation(store) { store.messages.contains { $0.text == "This chat must still deliver." } }
+        XCTAssertEqual(store.saved.outbox.first?.id, firstID)
+        _ = try await fixture(["rejectedChat": NSNull()])
+        await store.select(firstChat)
+        await store.retryMessage(firstID)
+        try await waitForConversation(store) { store.saved.outbox.isEmpty }
+        XCTAssertEqual(store.messages.filter { $0.phoneID == firstID }.count, 1)
+    }
+
+    @MainActor func testStaleCancelAndChatSwitchCannotConfirmWrongTurn() async throws {
+        _ = try await fixture(["reset": true, "holdReply": true])
+        try Connection.profile(await fixtureProfile()).save()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh(); store.speakReplies = false
+        store.draft = "Wait for cancellation."
+        await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty && store.replyActive }
+        _ = try await fixture(["staleCancel": true])
+        await store.action("cancel")
+        XCTAssertTrue(store.replyActive)
+        XCTAssertTrue(store.notice.contains("reply changed"))
+        _ = try await fixture(["staleCancel": false, "deferActions": true])
+        let cancel = Task { await store.action("cancel") }
+        for _ in 0..<50 where store.cancellingTurn == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(store.cancellingTurn)
+        XCTAssertEqual(store.responseStatus, "Stopping…")
+        await store.select(nil)
+        XCTAssertNil(store.cancellingTurn)
+        _ = try await fixture(["releaseActions": true, "failAction": true])
+        await cancel.value
+        XCTAssertTrue(store.notice.isEmpty, "An old cancellation failure cannot appear in the new chat.")
+        XCTAssertFalse(store.replyActive)
+    }
+
+    @MainActor func testSiriSendKeepsManualDraftFilesAndUsesQueue() async throws {
+        _ = try await fixture(["reset": true, "holdReply": true])
+        try Connection.profile(await fixtureProfile()).save()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close(); store.pruneAttachmentFiles() }
+        await store.refresh(); store.speakReplies = false
+        let chat = try XCTUnwrap(store.saved.chat)
+        try await store.importAttachment(Data("Keep this file".utf8), name: "notes.txt", type: "text/plain", chat: chat, origin: store.saved.origin)
+        let files = store.draftAttachments
+        store.draft = "My manual draft"
+        await store.send("A Siri request")
+        XCTAssertEqual(store.draft, "My manual draft")
+        XCTAssertEqual(store.draftAttachments, files)
+        XCTAssertTrue(store.replyActive)
+        store.draft = ""
+        await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty && store.snapshot?.queue?.count == 1 }
+        XCTAssertEqual(store.snapshot?.queue?.first?.files, files)
+        XCTAssertTrue(store.draftAttachments.isEmpty)
+        let status = try await fixture()
+        XCTAssertEqual((status["uploadRequests"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((status["sendRequests"] as? [[String: String]])?.map { $0["action"] }, ["queue", "queue"])
     }
     private var previousCache: Data?
     private var previousCredential: Data?
@@ -75,7 +210,7 @@ final class PersistenceTests: XCTestCase {
         _ = try await fixture(["reset": true])
     }
 
-    private func fixture(_ fields: [String: Bool] = [:]) async throws -> [String: Any] {
+    private func fixture(_ fields: [String: Any] = [:]) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: fields)

@@ -308,11 +308,11 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
             do {
                 var status = try await fixture()
                 var deadline = ContinuousClock.now.advanced(by: .seconds(3))
-                while (status["pendingActions"] as? [[String: Any]])?.first?["action"] as? String != "send", ContinuousClock.now < deadline {
+                while (status["pendingActions"] as? [[String: Any]])?.first?["action"] as? String != "queue", ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
                 }
                 XCTAssertEqual(status["sendAttempts"] as? Int, 1)
-                XCTAssertEqual((status["pendingActions"] as? [[String: Any]])?.first?["action"] as? String, "send")
+                XCTAssertEqual((status["pendingActions"] as? [[String: Any]])?.first?["action"] as? String, "queue")
                 let firstDraft = "A newer draft in the first chat stays separate from its accepted send."
                 store.draft = firstDraft; store.persist()
                 if !repair { _ = try await fixture(["deferIdleState": true]) }
@@ -334,7 +334,7 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
                 XCTAssertEqual(store.saved.outbox.first?.id, receipt.id, "A held server reply keeps the durable receipt even though send completed locally.")
 
                 status = try await fixture(["releaseAction": true, "holdSend": false])
-                XCTAssertFalse((status["pendingActions"] as? [[String: Any]])?.contains { $0["action"] as? String == "send" } ?? true)
+                XCTAssertFalse((status["pendingActions"] as? [[String: Any]])?.contains { $0["action"] as? String == "queue" } ?? true)
                 if repair {
                     // Wait for the old ACK to be consumed while verification remains held.
                     try await waitForConversation(store) { store.saved.outbox.isEmpty }

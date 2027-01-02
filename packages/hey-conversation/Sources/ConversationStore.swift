@@ -148,6 +148,7 @@ final class ConversationStore {
     private var acknowledged = Set<String>()
     private var awaitingReply = [String: String]()
     private(set) var cancellingTurn: String?
+    private var uploadingMessage: String?
     private var navigating: Task<Void, Never>?
     private var refreshing: (id: UUID, selection: Int, session: String?)?
     private var selection = 0
@@ -493,7 +494,8 @@ final class ConversationStore {
             if let pending = awaitingReply[next.chat] {
                 let user = messages.firstIndex { $0.phoneID?.caseInsensitiveCompare(pending) == .orderedSame }
                 if next.queue?.contains(where: { $0.id.caseInsensitiveCompare(pending) == .orderedSame }) == true ||
-                    user.map({ messages.dropFirst($0 + 1).contains { $0.speaker != "You" && !($0.text ?? "").isEmpty } }) == true {
+                    user.map({ messages.dropFirst($0 + 1).contains { $0.speaker != "You" && !($0.text ?? "").isEmpty } }) == true ||
+                    (user != nil && next.turn?.caseInsensitiveCompare(pending) == .orderedSame && next.canCancel != true && ["idle", "listening"].contains(next.voice.phase)) {
                     awaitingReply[next.chat] = nil
                 }
             }
@@ -616,6 +618,11 @@ final class ConversationStore {
         guard let snapshot, snapshot.chat == saved.chat, snapshot.turn != nil else { return false }
         return snapshot.canCancel == true
     }
+    var replyInProgress: Bool {
+        guard let snapshot, snapshot.chat == saved.chat else { return false }
+        return replyActive || snapshot.approval != nil || snapshot.voice.processing == true ||
+            ["thinking", "speaking"].contains(snapshot.voice.phase) || (snapshot.paused && snapshot.canPause)
+    }
     var responseStatus: String? {
         guard let chat = saved.chat else { return nil }
         if cancellingTurn != nil { return connected ? "Stopping…" : "Couldn’t stop. Reconnect and try again." }
@@ -624,22 +631,23 @@ final class ConversationStore {
             if !pending.isEmpty { return "Saved on iPhone" }
             return connectionInterrupted ? "Reconnecting to your Mac…" : nil
         }
+        if pending.contains(where: { $0.id == uploadingMessage }) { return "Uploading…" }
         if pending.contains(where: { !acknowledged.contains($0.id) }) { return "Sending…" }
         if snapshot?.approval != nil { return "Needs approval" }
         if snapshot?.paused == true && replyActive { return "Reply paused" }
-        if let turn = awaitingReply[chat], snapshot?.queue?.contains(where: { $0.id == turn }) != true { return "Thinking…" }
-        if replyActive {
+        if replyOn && playbackRunning { return "Speaking" }
+        if let turn = awaitingReply[chat], snapshot?.turn?.caseInsensitiveCompare(turn) != .orderedSame { return "Sending…" }
+        if replyInProgress {
             if snapshot?.tools?.contains(where: { $0.state == "Running" }) == true { return "Working…" }
-            if let turn = snapshot?.turn, let index = messages.firstIndex(where: { $0.phoneID == turn }),
-               messages.dropFirst(index + 1).contains(where: { $0.speaker != "You" && !($0.text ?? "").isEmpty }) { return nil }
             return "Thinking…"
         }
-        return nil
+        if awaitingReply[chat] != nil { return "Sending…" }
+        return importingAttachments ? "Importing attachments…" : nil
     }
     var suggestedMessage: Snapshot.Suggestion? {
-        guard connected, !busy, !voiceOn, !voiceStarting, snapshot?.chat == saved.chat,
+        guard connected, !busy, !voiceOn, !voiceStarting, !replyStarting, !playbackRunning, snapshot?.chat == saved.chat,
               draftAttachments.isEmpty, !importingAttachments,
-              snapshot?.canSend == true, snapshot?.approval == nil, !replyActive,
+              snapshot?.canSend == true, !replyInProgress, snapshot?.paused != true, snapshot?.voice.phase == "idle",
               draft.isEmpty,
               !saved.outbox.contains(where: { $0.chat == saved.chat }), snapshot?.queue?.isEmpty != false,
               let suggestion = snapshot?.suggestion, !suggestion.text.isEmpty, suggestion.id != consumedSuggestion else { return nil }
@@ -689,7 +697,9 @@ final class ConversationStore {
                     }
                     if busy || Task.isCancelled { break }
                     let currentSelection = selection
+                    if item.files?.isEmpty == false { uploadingMessage = item.id }
                     try await uploadAttachments(item, transport: currentTransport)
+                    if uploadingMessage == item.id { uploadingMessage = nil }
                     guard transport === currentTransport, selection == currentSelection, !busy, !Task.isCancelled else { break }
                     if spokenMessages.contains(item.id), item.chat == saved.chat, speakReplies, !voiceOn, !voiceStarting {
                         await startSpokenReplies()
@@ -709,6 +719,7 @@ final class ConversationStore {
                         await refresh()
                     }
                 } catch {
+                    if uploadingMessage == item.id { uploadingMessage = nil }
                     guard transport === currentTransport, !Task.isCancelled else { break }
                     if retryableTransportError(error) { connected = false; break }
                     if let index = saved.outbox.firstIndex(where: { $0.id == item.id }) {
@@ -886,8 +897,15 @@ final class ConversationStore {
             return
         }
         do {
-            _ = try await call(action, fields)
+            let result = try await call(action, fields)
             guard selection == currentSelection, sessionID == requestedSession, transport === currentTransport, !Task.isCancelled else { return }
+            if (deciding || cancelledTurn != nil), result["stale"] as? Bool == true {
+                refreshing = nil
+                await refresh()
+                guard selection == currentSelection, sessionID == requestedSession, transport === currentTransport else { return }
+                notice = "The reply changed. Check its current state before trying again."
+                return
+            }
             if deciding || cancelledTurn != nil { refreshing = nil }
             if let cancelledTurn, let chat = saved.chat, awaitingReply[chat] == cancelledTurn { awaitingReply[chat] = nil }
             notice = ""; await refresh()

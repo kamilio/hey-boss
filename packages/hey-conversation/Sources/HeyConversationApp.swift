@@ -453,7 +453,7 @@ struct ConversationView: View {
                                     ConversationAttachmentLabel(file: file).padding(.horizontal, 12).padding(.vertical, 6)
                                         .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 9))
                                 }
-                                if visibleQueuedMessages.contains(item.id) {
+                                if visibleQueuedMessages.contains(item.id), item.error == nil, !store.connected {
                                     Text("Saved on iPhone").font(.footnote).foregroundStyle(ConversationColors.muted)
                                         .accessibilityHint("Sends automatically when connected.")
                                 }
@@ -500,7 +500,7 @@ struct ConversationView: View {
                         }
                         if let status = store.responseStatus, !voiceActive {
                             HStack(spacing: 8) {
-                                if ["Sending…", "Thinking…", "Working…", "Stopping…"].contains(status) {
+                                if ["Sending…", "Thinking…", "Working…", "Stopping…", "Uploading…", "Importing attachments…"].contains(status) {
                                     if reduceMotion { Image(systemName: "hourglass") }
                                     else { ProgressView().tint(ConversationColors.muted) }
                                 }
@@ -688,14 +688,14 @@ struct ConversationView: View {
             }
             if !voiceActive {
                 let hasDraft = !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.draftAttachments.isEmpty
-                let stop = !hasDraft && !store.importingAttachments && store.replyActive
+                let stop = !hasDraft && !store.importingAttachments && (store.replyActive || store.cancellingTurn != nil)
                 Button {
                     Task { if stop { await store.action("cancel") } else { await store.send() } }
                 } label: {
                     Image(systemName: stop ? "stop.circle.fill" : "arrow.up.circle.fill")
                         .font(.system(size: 32)).frame(width: 44, height: 44)
                 }.buttonStyle(.plain)
-                    .accessibilityLabel(stop ? (store.cancellingTurn == nil ? "Stop reply" : "Stopping reply") : store.suggestedMessage != nil ? "Send suggested message" : store.replyActive ? "Queue message" : "Send message")
+                    .accessibilityLabel(stop ? (store.cancellingTurn == nil ? "Stop reply" : "Stopping reply") : store.suggestedMessage != nil ? "Send suggested message" : store.replyInProgress ? "Queue message" : "Send message")
                     .accessibilityIdentifier("primaryComposerAction")
                     .foregroundStyle(ConversationColors.accent)
                     .disabled(store.saved.chat == nil || (stop ? store.cancellingTurn != nil : (!hasDraft && store.suggestedMessage == nil) || store.importingAttachments))
