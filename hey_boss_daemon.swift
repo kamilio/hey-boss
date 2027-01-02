@@ -338,7 +338,7 @@ final class Reply {
         channel = DispatchIO(type: .stream, fileDescriptor: fd, queue: .global(qos: .userInitiated)) { _ in Darwin.close(fd) }
     }
     func event(_ response: [String: Any], final: Bool = false, completion: ((Int32) -> Void)? = nil) {
-        guard var bytes = try? JSONSerialization.data(withJSONObject: response) else { channel.close(); return }
+        guard var bytes = try? JSONSerialization.data(withJSONObject: response, options: .withoutEscapingSlashes) else { channel.close(); return }
         bytes.append(10)
         let data = bytes.withUnsafeBytes { DispatchData(bytes: $0) }
         channel.write(offset: 0, data: data, queue: .global(qos: .userInitiated)) { [self] done, _, error in
@@ -348,7 +348,7 @@ final class Reply {
     }
     func send(_ response: [String: Any]) {
 
-        guard let bytes = try? JSONSerialization.data(withJSONObject: response) else { channel.close(); return }
+        guard let bytes = try? JSONSerialization.data(withJSONObject: response, options: .withoutEscapingSlashes) else { channel.close(); return }
         let data = bytes.withUnsafeBytes { DispatchData(bytes: $0) }
         channel.write(offset: 0, data: data, queue: .global(qos: .userInitiated)) { [self] done, _, _ in
             if done { channel.close() }

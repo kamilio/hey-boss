@@ -6314,8 +6314,27 @@ func auditConversationSessions(_ path: String) throws {
     print("PASS all-session inspection, targeted cleanup, draft preservation, independent upgrade locks and failed handoff cleanup")
 }
 
+func auditAttachmentReplySize() throws {
+    let contents = Data(repeating: 255, count: 5 * 1024 * 1024)
+    for streaming in [false, true] {
+        var peers: [Int32] = [0, 0]
+        precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &peers) == 0)
+        let reader = FileHandle(fileDescriptor: peers[0], closeOnDealloc: true)
+        defer { try? reader.close() }
+        let reply = Reply(peers[1])
+        let payload: [String: Any] = ["status": "ok", "data": contents.base64EncodedString()]
+        if streaming { reply.event(payload, final: true) } else { reply.send(payload) }
+        let bytes = reader.readDataToEndOfFile()
+        precondition(bytes.count < 8 * 1024 * 1024, "A maximum-size attachment reply must fit the native tunnel limit.")
+        let response = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+        precondition(Data(base64Encoded: response["data"] as! String) == contents)
+    }
+    print("PASS maximum attachment replies fit the tunnel limit without changing their contents")
+}
+
 @available(macOS 26, *)
 func auditAttachments(_ path: String) throws {
+    try auditAttachmentReplySize()
     let root = URL(fileURLWithPath:path), index = root.appendingPathComponent("current.json")
     var chat = VoiceConversation(cli:"/usr/bin/false",saveURL:index)
     func call(_ action:String, _ fields:[String:Any] = [:]) throws -> [String:Any] {
