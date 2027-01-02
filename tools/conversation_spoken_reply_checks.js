@@ -6,6 +6,19 @@ async (page) => {
   let lost=false,loseSend=false;
   const accepted=new Set();
   await page.addInitScript(()=>{
+    const fetch=window.fetch;
+    window.fetch=async (url,init)=>{
+      if(url!=='/api' || !init?.body || JSON.parse(init.body).action!=='watch')return fetch(url,init);
+      let push;
+      const abort=()=>{if(window.pushChange===push)window.pushChange=null;};
+      return new Response(new ReadableStream({
+        start(controller){
+          window.pushChange=push=event=>controller.enqueue(new TextEncoder().encode(JSON.stringify(event)+'\n'));
+          init.signal?.addEventListener('abort',()=>{abort();controller.error(init.signal.reason);},{once:true});
+          push({status:'ok',ready:true});
+        }, cancel:abort
+      }),{headers:{'Content-Type':'application/x-ndjson'}});
+    };
     window.microphoneRequests=0;
     navigator.mediaDevices.getUserMedia=async()=>{window.microphoneRequests++;throw Error('Unexpected microphone request');};
   });
@@ -41,6 +54,7 @@ async (page) => {
       }
     }
     await route.fulfill({json:r});
+    if(p.action==='send')await page.evaluate(()=>window.pushChange?.({state:true,audio:true}));
   });
   await page.reload();await page.waitForFunction(()=>connected===true);
   const toggle=page.getByRole('button',{name:'Speak replies',exact:true});
