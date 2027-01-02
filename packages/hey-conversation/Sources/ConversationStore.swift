@@ -146,6 +146,8 @@ final class ConversationStore {
     private var sessionID: String?
     private var sending: Task<Void, Never>?
     private var acknowledged = Set<String>()
+    private var awaitingReply = [String: String]()
+    private(set) var cancellingTurn: String?
     private var navigating: Task<Void, Never>?
     private var refreshing: (id: UUID, selection: Int, session: String?)?
     private var selection = 0
@@ -488,6 +490,13 @@ final class ConversationStore {
                 next.voiceStamp = stamp
             }
             snapshot = next
+            if let pending = awaitingReply[next.chat] {
+                let user = messages.firstIndex { $0.phoneID?.caseInsensitiveCompare(pending) == .orderedSame }
+                if next.queue?.contains(where: { $0.id.caseInsensitiveCompare(pending) == .orderedSame }) == true ||
+                    user.map({ messages.dropFirst($0 + 1).contains { $0.speaker != "You" && !($0.text ?? "").isEmpty } }) == true {
+                    awaitingReply[next.chat] = nil
+                }
+            }
             renderedBefore = before
             connectionNotice = ""
             connected = true
@@ -545,7 +554,7 @@ final class ConversationStore {
         messages = (next.messages ?? []).enumerated().map { index, message in
             var message = message; message.id = index; return message
         }
-        snapshot = nil; before = nil; renderedBefore = nil; showChats = false; notice = ""
+        snapshot = nil; before = nil; renderedBefore = nil; showChats = false; notice = ""; cancellingTurn = nil
         guard transport != nil else { return }
         let currentTransport = transport, currentSelection = selection
         navigating = Task {
@@ -603,11 +612,35 @@ final class ConversationStore {
         }
     }
     private var consumedSuggestion: String?
+    var replyActive: Bool {
+        guard let snapshot, snapshot.chat == saved.chat, snapshot.turn != nil else { return false }
+        return snapshot.canCancel == true
+    }
+    var responseStatus: String? {
+        guard let chat = saved.chat else { return nil }
+        if cancellingTurn != nil { return connected ? "Stopping…" : "Couldn’t stop. Reconnect and try again." }
+        let pending = saved.outbox.filter { $0.chat == chat && $0.error == nil }
+        if !connected {
+            if !pending.isEmpty { return "Saved on iPhone" }
+            return connectionInterrupted ? "Reconnecting to your Mac…" : nil
+        }
+        if pending.contains(where: { !acknowledged.contains($0.id) }) { return "Sending…" }
+        if snapshot?.approval != nil { return "Needs approval" }
+        if snapshot?.paused == true && replyActive { return "Reply paused" }
+        if let turn = awaitingReply[chat], snapshot?.queue?.contains(where: { $0.id == turn }) != true { return "Thinking…" }
+        if replyActive {
+            if snapshot?.tools?.contains(where: { $0.state == "Running" }) == true { return "Working…" }
+            if let turn = snapshot?.turn, let index = messages.firstIndex(where: { $0.phoneID == turn }),
+               messages.dropFirst(index + 1).contains(where: { $0.speaker != "You" && !($0.text ?? "").isEmpty }) { return nil }
+            return "Thinking…"
+        }
+        return nil
+    }
     var suggestedMessage: Snapshot.Suggestion? {
         guard connected, !busy, !voiceOn, !voiceStarting, snapshot?.chat == saved.chat,
               draftAttachments.isEmpty, !importingAttachments,
-              snapshot?.canSend == true, snapshot?.approval == nil,
-              draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              snapshot?.canSend == true, snapshot?.approval == nil, !replyActive,
+              draft.isEmpty,
               !saved.outbox.contains(where: { $0.chat == saved.chat }), snapshot?.queue?.isEmpty != false,
               let suggestion = snapshot?.suggestion, !suggestion.text.isEmpty, suggestion.id != consumedSuggestion else { return nil }
         return suggestion
@@ -624,6 +657,7 @@ final class ConversationStore {
         do {
             try save(next); saved = next; pendingSave?.cancel(); pendingSave = nil
             if speakReplies, !voiceOn, !voiceStarting { spokenMessages.insert(item.id) }
+            awaitingReply[chat] = item.id
             if snapshot?.chat == chat { consumedSuggestion = snapshot?.suggestion?.id }
             notice = ""
             if requestedText != nil {
@@ -636,21 +670,23 @@ final class ConversationStore {
     private func flush() async {
         guard connected, !busy, sending == nil, !saved.outbox.isEmpty, let currentTransport = transport else { return }
         let task = Task {
+            var blockedChats = Set(saved.outbox.filter { $0.error != nil }.map(\.chat))
             for item in saved.outbox where item.error == nil && !acknowledged.contains(item.id) {
                 if busy || Task.isCancelled { break }
+                if blockedChats.contains(item.chat) { continue }
                 do {
                     try await ensureChat(item.chat)
                     let state = try await call("state", ["chat": item.chat])
                     guard transport === currentTransport, !Task.isCancelled else { break }
                     guard state["chat"] as? String == item.chat else {
-                        notice = "Open the message’s chat on your Mac to send it."
-                        continue
+                        throw ConversationError("Open this chat on your Mac, then retry the message.")
                     }
                     guard state["queuedSend"] as? Bool == true else {
-                        notice = "Update Hey Boss on your Mac to send saved messages."
-                        continue
+                        throw ConversationError("Update Hey Boss on your Mac, then retry the message.")
                     }
-                    guard state["canSend"] as? Bool == true else { continue }
+                    guard state["canSend"] as? Bool == true else {
+                        throw ConversationError("Your Mac can’t accept this message. Open its chat on your Mac, then retry.")
+                    }
                     if busy || Task.isCancelled { break }
                     let currentSelection = selection
                     try await uploadAttachments(item, transport: currentTransport)
@@ -660,9 +696,11 @@ final class ConversationStore {
                     }
                     guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { break }
                     let speak = spokenMessages.contains(item.id) && item.chat == saved.chat && replyOn && speakReplies
-                    let result = try await call("send", ["chat": item.chat, "message": item.id, "text": item.text, "files": (item.files ?? []).map(\.id), "speakReply": speak])
+                    let result = try await call("queue", ["chat": item.chat, "message": item.id, "text": item.text, "files": (item.files ?? []).map(\.id), "speakReply": speak])
                     guard transport === currentTransport, !Task.isCancelled else { break }
-                    guard (result["accepted"] as? String)?.lowercased() == item.id.lowercased() else { break }
+                    guard (result["accepted"] as? String)?.lowercased() == item.id.lowercased() else {
+                        throw ConversationError("Your Mac didn’t confirm this message. Retry to check its delivery safely.")
+                    }
                     acknowledged.insert(item.id)
                     spokenMessages.remove(item.id)
                     notice = ""
@@ -672,13 +710,26 @@ final class ConversationStore {
                     }
                 } catch {
                     guard transport === currentTransport, !Task.isCancelled else { break }
-                    if retryableTransportError(error) { connected = false }
-                    else { notice = friendly(error) }
-                    break
+                    if retryableTransportError(error) { connected = false; break }
+                    if let index = saved.outbox.firstIndex(where: { $0.id == item.id }) {
+                        saved.outbox[index].error = friendly(error)
+                        awaitingReply[item.chat] = nil
+                        persist()
+                    }
+                    blockedChats.insert(item.chat)
                 }
             }
         }
         sending = task; await task.value; sending = nil
+    }
+    func retryMessage(_ id: String) async {
+        guard let index = saved.outbox.firstIndex(where: { $0.id == id }) else { return }
+        var next = saved
+        next.outbox[index].error = nil
+        do { try save(next); saved = next }
+        catch { notice = "Could not save your retry. Try again."; return }
+        awaitingReply[next.outbox[index].chat] = id
+        await refresh()
     }
     func removeQueued(_ id: String, chat: String) async {
         guard !busy else { return }
@@ -720,6 +771,7 @@ final class ConversationStore {
             next.outbox.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame && $0.chat == chat }
             try save(next); saved = next
             pruneAttachmentFiles()
+            if awaitingReply[chat]?.caseInsensitiveCompare(id) == .orderedSame { awaitingReply[chat] = nil }
             if snapshot?.chat == chat { snapshot?.queue?.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame } }
             notice = ""; await refresh()
         } catch {
@@ -756,10 +808,14 @@ final class ConversationStore {
         defer { if deciding { busy = false } }
         let currentTransport = transport, currentSelection = selection, requestedSession = sessionID
         var fields = fields
+        var cancelledTurn: String?
         if action == "cancel" {
-            guard snapshot?.canCancel == true, let turn = snapshot?.turn else { return }
+            guard replyActive, cancellingTurn == nil, let turn = snapshot?.turn else { return }
             fields["message"] = turn
+            cancelledTurn = turn
+            cancellingTurn = turn
         }
+        defer { if let cancelledTurn, cancellingTurn == cancelledTurn { cancellingTurn = nil } }
         if action == "interrupt", snapshot?.voice.interrupt != true && snapshot?.interruptLabel == nil { return }
         if action == "pause" {
             guard pendingPause == nil, snapshot?.canPause == true else { return }
@@ -832,12 +888,17 @@ final class ConversationStore {
         do {
             _ = try await call(action, fields)
             guard selection == currentSelection, sessionID == requestedSession, transport === currentTransport, !Task.isCancelled else { return }
-            if deciding { refreshing = nil }
+            if deciding || cancelledTurn != nil { refreshing = nil }
+            if let cancelledTurn, let chat = saved.chat, awaitingReply[chat] == cancelledTurn { awaitingReply[chat] = nil }
             notice = ""; await refresh()
         } catch {
             if deciding, snapshot?.approval?.id != fields["text"] as? String { return }
+            if let cancelledTurn, snapshot?.turn != cancelledTurn { return }
             if selection == currentSelection, sessionID == requestedSession, transport === currentTransport, !Task.isCancelled {
-                if retryableTransportError(error) { connected = false }
+                if retryableTransportError(error) {
+                    connected = false
+                    if deciding || cancelledTurn != nil { notice = "Couldn’t reach your Mac. Reconnect, then try again." }
+                }
                 else { notice = friendly(error) }
             }
         }
@@ -1153,7 +1214,7 @@ final class ConversationStore {
             if FileManager.default.fileExists(atPath: SavedConversation.url.path) { try FileManager.default.removeItem(at: SavedConversation.url) }
             cacheReadable = true
             try Connection.forget(); transport?.close(); transport = nil; snapshot = nil; before = nil; renderedBefore = nil; messages = []; chats = []; chatNext = nil; connected = false
-            saved = SavedConversation(); acknowledged.removeAll(); persist(); notice = ""; connectionNotice = ""; showSettings = false
+            saved = SavedConversation(); acknowledged.removeAll(); awaitingReply.removeAll(); cancellingTurn = nil; persist(); notice = ""; connectionNotice = ""; showSettings = false
             pruneAttachmentFiles()
         } catch { notice = friendly(error) }
     }

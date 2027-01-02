@@ -491,6 +491,23 @@ struct ConversationView: View {
                                 }
                                 .id("queue-\(item.id)")
                         }
+                        ForEach(store.saved.outbox.filter { $0.chat == store.saved.chat && $0.error != nil }) { item in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(item.error ?? "").font(.footnote).foregroundStyle(ConversationColors.danger)
+                                Button("Retry message") { Task { await store.retryMessage(item.id) } }
+                                    .frame(minHeight: 44).disabled(store.busy)
+                            }.accessibilityIdentifier("sendError-" + item.id)
+                        }
+                        if let status = store.responseStatus, !voiceActive {
+                            HStack(spacing: 8) {
+                                if ["Sending…", "Thinking…", "Working…", "Stopping…"].contains(status) {
+                                    if reduceMotion { Image(systemName: "hourglass") }
+                                    else { ProgressView().tint(ConversationColors.muted) }
+                                }
+                                Text(status).font(.footnote)
+                            }.foregroundStyle(ConversationColors.muted)
+                                .accessibilityElement(children: .combine).accessibilityIdentifier("responseStatus")
+                        }
                     }.padding(.horizontal, 20).padding(.vertical, 12)
                         .padding(.bottom, store.before == nil ? 0 : 60)
                         .frame(maxWidth: 768).frame(maxWidth: .infinity)
@@ -629,20 +646,18 @@ struct ConversationView: View {
                                     .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil)
                             }.buttonStyle(.borderedProminent).controlSize(.large).tint(ConversationColors.primary).foregroundStyle(.white)
                         }.disabled(store.busy)
-                        if voiceActive { Divider(); voiceButtons }
                     }
                     .frame(maxWidth: sideBySide ? 320 : .infinity)
                 }
-            } else {
-                if !currentNotice.isEmpty { notice(currentNotice) }
-                if !voiceActive {
-                    ConversationDraftAttachments(store: store)
-                    if microphoneDenied { microphoneSettings }
-                    ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize), placeholder: store.suggestedMessage?.text ?? "")
-                        .frame(minHeight: 24, alignment: .topLeading)
-                }
-                composerControls
             }
+            if store.snapshot?.approval == nil, !currentNotice.isEmpty { notice(currentNotice) }
+            if !voiceActive {
+                ConversationDraftAttachments(store: store)
+                if microphoneDenied { microphoneSettings }
+                ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize), placeholder: store.suggestedMessage?.text ?? "")
+                    .frame(minHeight: 24, alignment: .topLeading)
+            }
+            composerControls
         }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 4)
             .background(voiceActive ? .clear : ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
             .background(voiceActive ? .clear : ConversationColors.background, in: RoundedRectangle(cornerRadius: 18))
@@ -666,20 +681,25 @@ struct ConversationView: View {
                         .accessibilityIdentifier("speakReplies")
                         .accessibilityValue(store.speakReplies ? "On" : "Off")
                         .accessibilityHint("Reads new replies to typed messages. Does not turn on the microphone.")
-                if store.snapshot?.canCancel == true {
-                    icon("Stop reply", "stop.fill") { Task { await store.action("cancel") } }
-                }
                 Spacer(minLength: 0)
             }
             if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
                 icon("Resume queued messages", "tray.and.arrow.up") { Task { await store.resumeQueue() } }.disabled(store.busy)
             }
             if !voiceActive {
-                Button { Task { await store.send() } } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 32)).frame(width: 44, height: 44)
-                }.buttonStyle(.plain).accessibilityLabel(store.suggestedMessage == nil ? "Send message" : "Send suggested message").foregroundStyle(ConversationColors.accent)
-                    .disabled((store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.suggestedMessage == nil && store.draftAttachments.isEmpty) || store.saved.chat == nil || store.importingAttachments)
-                    .keyboardShortcut(store.showChats && !wide ? nil : KeyboardShortcut(.return, modifiers: .command))
+                let hasDraft = !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.draftAttachments.isEmpty
+                let stop = !hasDraft && !store.importingAttachments && store.replyActive
+                Button {
+                    Task { if stop { await store.action("cancel") } else { await store.send() } }
+                } label: {
+                    Image(systemName: stop ? "stop.circle.fill" : "arrow.up.circle.fill")
+                        .font(.system(size: 32)).frame(width: 44, height: 44)
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(stop ? (store.cancellingTurn == nil ? "Stop reply" : "Stopping reply") : store.suggestedMessage != nil ? "Send suggested message" : store.replyActive ? "Queue message" : "Send message")
+                    .accessibilityIdentifier("primaryComposerAction")
+                    .foregroundStyle(ConversationColors.accent)
+                    .disabled(store.saved.chat == nil || (stop ? store.cancellingTurn != nil : (!hasDraft && store.suggestedMessage == nil) || store.importingAttachments))
+                    .keyboardShortcut(stop || (store.showChats && !wide) ? nil : KeyboardShortcut(.return, modifiers: .command))
             }
         }.foregroundStyle(ConversationColors.muted)
     }
@@ -692,9 +712,10 @@ struct ConversationView: View {
                 .background(ConversationColors.surface, in: Circle()).accessibilityIdentifier("muteVoice")
             VoiceIndicator(store: store)
             Spacer(minLength: 0)
-            if store.snapshot?.canCancel == true && store.snapshot?.approval == nil {
+            if store.replyActive {
                 icon("Stop reply", "stop.fill") { Task { await store.action("cancel") } }
                     .foregroundStyle(ConversationColors.text).background(ConversationColors.surface, in: Circle())
+                    .disabled(store.cancellingTurn != nil)
             }
             icon("End voice", "phone.down.fill") { store.endVoice() }
                 .foregroundStyle(ConversationColors.danger).background(ConversationColors.danger.opacity(0.12), in: Circle())
