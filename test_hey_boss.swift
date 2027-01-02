@@ -151,19 +151,52 @@ func audit() {
             return Data(base64Encoded:encoded)!.count / 2
         }
         precondition(fetch(0, 0, 1500) == 8000)
+        precondition(fetch(0, 0, Int.min) == 8000)
         precondition(fetch(8000, 0) == 0)
-        precondition(fetch(8000, 0, 1500) == 12000)
-        precondition(fetch(20000, 0, Int.max) == 4000)
+        precondition(fetch(8000, 0, 1500) == 16000)
+        precondition(fetch(24000, 0, Int.max) == 0)
         precondition(fetch(24000, 0, 1500) == 0)
         precondition(fetch(24000, 3200, 1500) == 3200)
         audio.auditPhoneAway(86400)
-        precondition(fetch(3200, 3200, 1500) == 12000, "Reconnection must replay unheard frames from the retained passage")
+        precondition(fetch(3200, 3200, 1500) == 24000, "Reconnection must replay unheard frames from the retained passage")
         audio.pause()
         audio.auditPhoneAway(3600)
         precondition(fetch(3200, 3200, 1500) == 0, "Reconnection must honor explicit playback pause")
         audio.resume()
-        precondition(fetch(3200, 3200, 1500) == 12000)
+        precondition(fetch(3200, 3200, 1500) == 24000)
         print("Phone playback reserve respects legacy, packet and heard-frame limits")
+        let slow = ReviewAudio()
+        slow.phoneSession = UUID()
+        let longBuffer = AVAudioPCMBuffer(pcmFormat:format, frameCapacity:160000)!
+        longBuffer.frameLength = longBuffer.frameCapacity
+        longBuffer.floatChannelData![0].initialize(repeating:0, count:Int(longBuffer.frameLength))
+        slow.auditPhonePlayback(longBuffer)
+        var received = 0, played = 0
+        // Warm the reserve, then acknowledge 800 ms between requests. Exercise
+        // actual PCM responses; each exchange must replace all consumed frames.
+        for exchange in 0..<10 {
+            if exchange >= 2 {
+                precondition(received - played >= 12800, "Playback reserve ran out between 800 ms exchanges")
+                played += 12800
+            }
+            let request = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:
+                ["action":"exchange", "generation":0, "received":received, "played":played, "playbackMilliseconds":1500]))
+            let reply = try! slow.exchange(request)
+            let frames = ((reply["pcm"] as? String).flatMap { Data(base64Encoded:$0) }?.count ?? 0) / 2
+            precondition(reply["offset"] as? Int == received)
+            received += frames
+            precondition(received - played <= 24000, "Server exceeded the negotiated reserve")
+            if exchange >= 2 { precondition(frames == 12800, "Each exchange must replenish 800 ms of played audio") }
+        }
+        precondition(received > 8 * 12800, "Playback packets must sustain an 800 ms exchange cadence")
+        slow.stopPlayback(); slow.auditPhonePlayback(longBuffer)
+        let stale = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:
+            ["action":"exchange", "generation":0, "received":received, "played":received, "playbackMilliseconds":1500]))
+        let restarted = try! slow.exchange(stale)
+        precondition(restarted["generation"] as? Int == 1 && restarted["offset"] as? Int == 0)
+        precondition(Data(base64Encoded:restarted["pcm"] as! String)!.count / 2 == 8000, "Stale cursors must not skip a new generation's first packet")
+        slow.stop()
+        print("Phone playback fills its bounded reserve across sustained 800 ms exchanges")
         audio.stop()
         precondition(!audio.auditPhoneActive && audio.stopped)
         precondition((try? audio.exchange(legacyRequest)) == nil && !audio.auditPhoneActive, "A stopped session must not reconnect")

@@ -8364,8 +8364,8 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         var result: [String: Any] = ["generation":phoneGeneration, "paused":paused || suspended, "volume":player.volume, "input":phoneInputAcknowledged]
         guard let passage = phonePassage, !paused, !suspended else { return result }
         let start = request.generation == phoneGeneration ? min(phoneSent, max(phonePlayed, request.received ?? 0)) : 0
-        // Keep the first response small. Subsequent exchanges can build a reserve
-        // across network stalls without advancing the heard-frame cursor.
+        // Keep the first response small, then fill the negotiated reserve in one
+        // exchange so packet capacity can keep up with slower round trips.
         let window = min(1500, max(500, request.playbackMilliseconds ?? 500))
         var offset = 0, bytes = Data()
         for buffer in passage.buffers {
@@ -8373,7 +8373,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
             let end = offset + Int(buffer.frameLength)
             defer { offset = end }
             let from = max(0, start - offset)
-            let limit = min(phonePlayed + rate * window / 1000, start + (start == 0 ? rate / 2 : rate * 3 / 4))
+            let limit = min(phonePlayed + rate * window / 1000, start + rate * (start == 0 ? 500 : window) / 1000)
             let count = min(end - offset - from, limit - max(start, offset))
             if count <= 0 { if end <= start { continue }; break }
             if let samples = buffer.floatChannelData {
