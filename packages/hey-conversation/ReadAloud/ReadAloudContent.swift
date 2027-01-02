@@ -52,6 +52,9 @@ enum ReadAloudError: LocalizedError {
                 return try document(text, title: values["title"] as? String ?? "Web article", source: values["source"] as? String)
             }
         }
+        for item in items {
+            if let text = item.attributedContentText?.string, !text.isEmpty { return try await resolve(text) }
+        }
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             let item = try await provider.loadItem(forTypeIdentifier: UTType.url.identifier)
             try Task.checkCancellation()
@@ -63,9 +66,6 @@ enum ReadAloudError: LocalizedError {
             try Task.checkCancellation()
             if let text = item as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return try await resolve(text) }
             if let text = item as? NSAttributedString, !text.string.isEmpty { return try await resolve(text.string) }
-        }
-        for item in items {
-            if let text = item.attributedContentText?.string, !text.isEmpty { return try await resolve(text) }
         }
         throw ReadAloudError.empty
     }

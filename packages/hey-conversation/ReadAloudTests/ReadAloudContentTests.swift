@@ -46,6 +46,10 @@ import SwiftUI
         let selected = try await ReadAloudContent.resolve(items: [item])
         XCTAssertEqual(selected.text, "Only the selected sentence.")
         XCTAssertEqual(selected.title, "Selected text")
+        item.attachments = [NSItemProvider(item: URL(string: "https://invalid.invalid/")! as NSURL, typeIdentifier: UTType.url.identifier)]
+        item.attributedContentText = NSAttributedString(string: "An explicit selection from another app.")
+        let attributed = try await ReadAloudContent.resolve(items: [item])
+        XCTAssertEqual(attributed.text, "An explicit selection from another app.")
     }
 
     func testTextAttachmentAndUnsupportedInput() async throws {
