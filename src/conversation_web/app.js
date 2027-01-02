@@ -125,6 +125,13 @@ function audioHealth(v) {
   text($('audioCapture'),`Microphone stalls · ${v.stalls}`);
   text($('audioPlayback'),`Playback gaps · ${v.gaps}`+(v.gaps?' · longest '+v.longestGap+' ms':''));
 }
+let consumedSuggestion=null;
+function suggestedMessage() {
+  const offered=snapshot?.suggestion;
+  return connected && !starting && !voice && snapshot?.chat===chat && snapshot.canSend && !snapshot.approval &&
+    !$('draft').value.trim() && !draftFiles(chat).length && !addingFiles && !queued().some(item=>item.chat===chat) &&
+    !snapshot.queue?.length && offered?.text && offered.id!==consumedSuggestion ? offered : null;
+}
 function connection() {
   modelSettings();
   text($('connectionRoute'),connected ? route : 'Reconnecting');
@@ -152,9 +159,12 @@ function connection() {
   $('fresh').disabled = !connected; $('history').disabled = !connected && !chatCache.size;
   $('newChat').disabled = !connected;
   for(const row of $('list').children) row.disabled=!connected && (!chatCache.has(row.dataset.chat) || !!voice || !!starting);
-  $('send').disabled = addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length); $('attach').disabled = !chat || addingFiles;
+  const offered=suggestedMessage();
+  $('suggestion').hidden=!offered; text($('suggestionText'),offered?.text || '');
+  $('send').disabled = addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length && !offered); $('attach').disabled = !chat || addingFiles;
   const sendLabel = !connected ? 'Save message for reconnection' : snapshot?.canCancel ? 'Queue message after this reply' : 'Send message';
   $('send').ariaLabel='Send message'; $('send').setAttribute('aria-description',sendLabel); $('send').title=sendLabel;
+  if(offered) { $('send').ariaLabel='Send suggested message'; $('send').title='Send suggested message'; }
   const phase=$('talk').dataset.phase || 'idle', v=snapshot?.voice;
   const streaming=phase==='thinking' && snapshot?.canCancel && ['Hey Boss','Codex'].includes($('messages').querySelector('article:last-of-type')?.speaker);
   const muted=!!v?.listeningPaused || $('talk').hasAttribute('data-muted');
@@ -1322,11 +1332,12 @@ $('composer').ondragover=e=>{if(e.dataTransfer.types.includes('Files'))e.prevent
 $('composer').ondrop=e=>{if(e.dataTransfer.files.length){e.preventDefault();void addFiles([...e.dataTransfer.files]);}};
 $('draft').oninput=()=>{connection();try{saveDraft();}catch{notice(Error('Could not save on this device. Keep this page open or copy your message.'));}};
 $('composer').onsubmit = async e => {
-  e.preventDefault(); const text=$('draft').value.trim(); if(addingFiles) return;
+  e.preventDefault(); const offered=suggestedMessage(), text=$('draft').value.trim() || offered?.text || ''; if(addingFiles) return;
   try {
     const files=draftFiles(chat);if(!text && !files.length)return;
     const item={id:crypto.randomUUID(),chat:chat || null,text,files,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
     localStorage.setItem(queuePrefix+item.id,JSON.stringify(item));
+    if(snapshot?.chat===chat)consumedSuggestion=snapshot.suggestion?.id || null;
     localStorage.removeItem(filesKey(chat));renderAttachments();
     $('draft').value=''; saveDraft(); $('notice').textContent=''; outbox();connection();
     $('timeline').scrollTop=$('timeline').scrollHeight;

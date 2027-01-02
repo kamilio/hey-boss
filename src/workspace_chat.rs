@@ -9,6 +9,7 @@ use std::time::Duration;
 #[serde(untagged, deny_unknown_fields)]
 enum Input {
     Turn { turn: String },
+    Suggest { suggest: String },
 }
 
 pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
@@ -42,8 +43,17 @@ pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
     let mut out = io::stdout().lock();
     let mut active = false;
     let mut pending_session = None;
+    let mut completed_turn: Option<String> = None;
+    let mut suggestion: Option<(String, std::time::Instant)> = None;
     loop {
-        let input = if active {
+        if suggestion
+            .as_ref()
+            .is_some_and(|(_, deadline)| std::time::Instant::now() >= *deadline)
+        {
+            let (id, _) = suggestion.take().unwrap();
+            let _ = session.cancel_suggestion(&format!("suggestion-{id}"));
+        }
+        let input = if active || suggestion.is_some() {
             rx.try_recv()
         } else {
             rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
@@ -51,6 +61,10 @@ pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
         match input {
             Ok(line) => match serde_json::from_str::<Input>(&line?)? {
                 Input::Turn { turn } => {
+                    if let Some((id, _)) = suggestion.take() {
+                        let _ = session.cancel_suggestion(&format!("suggestion-{id}"));
+                    }
+                    completed_turn = None;
                     if let Some(active_turn) = session.state().turn {
                         session.steer(&active_turn, &turn)?;
                     } else {
@@ -58,6 +72,19 @@ pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
                     }
                     active = true;
                     pending_session = session.state().session;
+                }
+                Input::Suggest { suggest } => {
+                    if !active && let Some(turn) = &completed_turn {
+                        if session
+                            .suggest_next_message(turn, &format!("suggestion-{suggest}"))
+                            .is_ok()
+                        {
+                            suggestion = Some((
+                                suggest,
+                                std::time::Instant::now() + Duration::from_secs(30),
+                            ));
+                        }
+                    }
                 }
             },
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -69,10 +96,38 @@ pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
             Err(mpsc::TryRecvError::Empty) => {}
         }
         if let Some(event) = session.receive(Duration::from_millis(40))? {
+            if let Event::Other(value) = &event
+                && let Some((id, _)) = &suggestion
+                && value["id"].as_str() == Some(format!("suggestion-{id}").as_str())
+            {
+                if let Some(text) = value["result"]["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|text| {
+                        !text.is_empty()
+                            && text.chars().count() <= 240
+                            && !text.chars().any(char::is_control)
+                    })
+                {
+                    serde_json::to_writer(
+                        &mut out,
+                        &serde_json::json!({"Suggestion":{"message":id,"text":text}}),
+                    )?;
+                    writeln!(out)?;
+                    out.flush()?;
+                }
+                suggestion = None;
+                continue;
+            }
             let recorded = matches!(&event, Event::Other(v) if v["method"] == "item/completed" && v["params"]["item"]["type"] == "userMessage");
             match event {
-                Event::TurnCompleted { ref status, .. } => {
+                Event::TurnCompleted {
+                    ref status, ref id, ..
+                } => {
                     active = false;
+                    if status == &TurnStatus::Completed {
+                        completed_turn = Some(id.clone());
+                    }
                     if status != &TurnStatus::Completed {
                         pending_session = None;
                     }

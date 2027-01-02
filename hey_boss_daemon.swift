@@ -14341,6 +14341,16 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     let hint = NSTextField(wrappingLabelWithString: "")
     private(set) var settings = NSMenuToolbarItem(itemIdentifier: .init("conversation-settings"))
     let input = ConversationComposer()
+    private let suggestionText = NSTextField(wrappingLabelWithString: "")
+    private let suggestionHint = NSTextField(labelWithString: "Suggested · Send to use")
+    private lazy var suggestionStrip = NSStackView(views: [suggestionText, suggestionHint])
+    private var suggestion: String?
+    private var suggestionTurn: UUID?
+    private var availableSuggestion: String? {
+        guard turnDone, phase == .idle, pauseID == nil, restoreError == nil, terminal == nil,
+              approvalSheet == nil, queuedMessages.isEmpty, pendingCapture == nil, selections.isEmpty else { return nil }
+        return suggestion
+    }
     let send = NSButton()
     let stopReply = NSButton(title: "Stop", target: nil, action: nil)
     let queueMenu = NSPopUpButton(frame: .zero, pullsDown: true)
@@ -14688,7 +14698,14 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         attachmentStrip.hasHorizontalScroller = true; attachmentStrip.autohidesScrollers = true
         attachmentRow.spacing = 6; attachmentRow.translatesAutoresizingMaskIntoConstraints = false
         attachmentStrip.documentView = attachmentRow
-        let entry = NSStackView(views: [attachmentStrip, input])
+        suggestionText.font = .systemFont(ofSize: 13); suggestionText.textColor = .labelColor
+        suggestionText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        suggestionHint.font = .systemFont(ofSize: 11); suggestionHint.textColor = .secondaryLabelColor
+        suggestionStrip.orientation = .vertical; suggestionStrip.alignment = .leading; suggestionStrip.spacing = 4
+        suggestionStrip.isHidden = true
+        let entry = NSStackView(views: [attachmentStrip, suggestionStrip, input])
+        suggestionStrip.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
+        suggestionText.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
         NSLayoutConstraint.activate([
             attachmentRow.leadingAnchor.constraint(equalTo: attachmentStrip.contentView.leadingAnchor),
             attachmentRow.topAnchor.constraint(equalTo: attachmentStrip.contentView.topAnchor),
@@ -15213,6 +15230,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             var result: [String:Any] = ["revision":phoneRevision, "start":start, "end":end,
                 "model":model, "models":directory == nil ? Self.models.map { ["id":$0.id,"name":$0.name] } : [], "canSelectModel":canSelectModel,
                 "queuedSend":true, "serverQueue":true, "queuePaused":queuePaused, "turn":activeTurn?.uuidString ?? NSNull(),
+                "suggestion":availableSuggestion.flatMap { text in activeTurn.map { ["id":$0.uuidString,"text":text] } } ?? NSNull(),
                 "queue":queuedMessages.map { ["id":$0.id.uuidString,"text":$0.text,"files":($0.files ?? []).map(\.payload)] as [String:Any] },
                 "canCancel":restoreError == nil && pauseID == nil && terminal == nil && (answering || approvalSheet != nil), "canSend":restoreError == nil]
             result.merge(phoneVoiceState(owns: owns)) { _, new in new }
@@ -15623,6 +15641,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return save()
     }
     func clearTurns() {
+        suggestion = nil; suggestionTurn = nil
         phoneHistory = UUID()
         phoneOrientation = "portrait"
         model = "poe/Gemini-4-Neon"
@@ -15803,8 +15822,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let playbackAction = playbackPaused || canResumeHeldReply ? "Resume reply" : "Pause reply"
         pauseReply.image = NSImage(systemSymbolName: playbackPaused || canResumeHeldReply ? "play.fill" : "pause.fill", accessibilityDescription: nil)
         pauseReply.toolTip = playbackAction; pauseReply.setAccessibilityLabel(playbackAction)
-        send.isEnabled = pauseID == nil && restoreError == nil && terminal == nil && (acceptsTypedMessage || answering) && !input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let offered = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? availableSuggestion : nil
+        suggestionStrip.isHidden = offered == nil
+        suggestionText.stringValue = offered ?? ""
+        send.isEnabled = pauseID == nil && restoreError == nil && terminal == nil && (acceptsTypedMessage || answering) && (!input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || offered != nil)
         send.toolTip = answering && !turnDone ? "Send follow-up after the current tool · Option-click to queue" : phase == .recording ? "Send typed message instead of recording" : "Send message"
+        if offered != nil { send.toolTip = "Send suggested message" }
         stopReply.isHidden = !answering && !heldReply && approvalSheet == nil
         queueMenu.isHidden = queuedMessages.isEmpty
         queueMenu.removeAllItems(); queueMenu.addItem(withTitle: "\(queuedMessages.count)")
@@ -15859,7 +15882,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     @objc func sendTyped() {
         guard pauseID == nil, restoreError == nil, terminal == nil, acceptsTypedMessage || answering else { return }
-        let text = input.stringValue
+        let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? availableSuggestion ?? input.stringValue : input.stringValue
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, beginSession() else { return }
         if NSApp.currentEvent?.modifierFlags.contains(.option) == true, answering && !turnDone || !queuedMessages.isEmpty {
             let queued = QueuedMessage(id: UUID(), text: Self.referencedTranscript(text, ends: [], selections: selections), capture: pendingCapture)
@@ -15877,6 +15900,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         input.stringValue = ""; respond(text)
     }
     @objc func stopCurrentReply() {
+        suggestion = nil; suggestionTurn = nil
         queuePaused = true
         interruptPlayback(); heldReply = false
         cancelTurn()
@@ -16237,6 +16261,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         turns.scrollToVisible(NSRect(x: 0, y: max(0, turns.bounds.maxY - 1), width: 1, height: 1))
     }
     @discardableResult func respond(_ transcript: String, ends: [(time: TimeInterval, offset: Int)] = [], phoneID: UUID? = nil, automatic: Bool = false, files: [ConversationFile] = []) -> Bool {
+        suggestion = nil; suggestionTurn = nil
         guard let instructions, !instructions.isEmpty else { stop("The conversation prompt is missing. Reinstall Hey Boss."); return false }
         if heldReply { interruptPlayback(); heldReply = false }
         if !stream.isEmpty { finishMessage(stream) }
@@ -16505,6 +16530,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         dismissApprovals(); turnDone = true; updateComposerActions()
         if !save() { failTerminal(status.stringValue) }
         playNext(); generateTitle()
+        if terminal == nil, queuedMessages.isEmpty,
+           messages.last(where: { $0.speaker == "You" || $0.speaker == "T3" })?.speaker == "You", let activeTurn {
+            suggestionTurn = activeTurn
+            if directory == nil { try? write(["suggest":activeTurn.uuidString, "model":model]) }
+            else { try? write(["suggest":activeTurn.uuidString]) }
+        }
         let chat = selected
         DispatchQueue.main.async { [weak self] in guard let self, self.selected == chat else { return }; self.drainQueue() }
     }
@@ -16952,6 +16983,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
         }
         switch kind {
+        case "Suggestion":
+            guard turnDone, suggestionTurn != nil, suggestionTurn == activeTurn, data["message"] as? String == activeTurn?.uuidString,
+                  let text = data["text"] as? String, !text.isEmpty else { return }
+            suggestion = text; updateComposerActions()
         case "DelegateReady":
             if !delegateResults.contains(where: { $0["id"] as? String == id }) { delegateResults.append(data) }
             deliverDelegateResults()

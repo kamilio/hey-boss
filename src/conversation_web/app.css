@@ -256,3 +256,5 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 .queued .button { display: block; min-height: 44px; margin-top: 4px }
 
 #remoteNotice { font-size: .75rem; color: var(--muted) }
+#suggestion{padding:0 0 12px;margin-bottom:12px;border-bottom:1px solid var(--line);font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+#suggestion small{display:block;margin-top:4px;color:var(--muted);font-size:12px}

@@ -39,6 +39,7 @@ async fn serve() -> Result<()> {
     };
     let work = async {
         let mut queued = std::collections::VecDeque::new();
+        let mut suggestion: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             let req = match queued.pop_front() {
                 Some(req) => req,
@@ -47,6 +48,37 @@ async fn serve() -> Result<()> {
                     item = completions.recv() => { emit(json!({"DelegateReady":item.context("Delegate delivery closed")?}))?; continue; },
                 },
             };
+            if let Some(task) = suggestion.take() {
+                task.abort();
+            }
+            if let Some(id) = req["suggest"].as_str() {
+                let (http, home, cwd, state) = (
+                    http.clone(),
+                    home.clone(),
+                    cwd.clone(),
+                    PathBuf::from(&state),
+                );
+                let id = id.to_owned();
+                let model = req["model"].as_str().unwrap_or("gpt-6.2-sol").to_owned();
+                suggestion = Some(tokio::spawn(async move {
+                    if let Ok(Ok(Some(text))) = tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        hey_boss_conversation::suggestion::sample(
+                            &http,
+                            "http://127.0.0.1:8080/v1/responses",
+                            &home,
+                            &cwd,
+                            &state,
+                            &model,
+                        ),
+                    )
+                    .await
+                    {
+                        let _ = emit(json!({"Suggestion":{"message":id,"text":text}}));
+                    }
+                }));
+                continue;
+            }
             if req["cancel"] == true {
                 queued.clear();
                 delegates.cancel()?;

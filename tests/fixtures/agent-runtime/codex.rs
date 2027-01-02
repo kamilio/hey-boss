@@ -190,6 +190,13 @@ impl Agent {
                 result = json!({"goal":self.goal});
             }
             "thread/goal/get" => result = json!({"goal":self.goal}),
+            "thread/sample" => {
+                assert_eq!(p["effort"], "low");
+                assert_eq!(p["turnTrigger"], "automation");
+                assert!(value(&p["prompt"]).contains("Predict the human user's next message"));
+                result = json!({"text":"Show me the test.","sourceTurnId":p["expectedTurnId"]});
+            }
+            "thread/sample/cancel" => {},
             "thread/backgroundTerminals/list" => {
                 assert_eq!(p["threadId"], self.session);
                 result = json!({"data":self.native.as_ref().map(|_|json!({"itemId":"native-item","processId":"native-tool"})).into_iter().collect::<Vec<_>>(),"nextCursor":null})

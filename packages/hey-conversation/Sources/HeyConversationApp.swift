@@ -513,6 +513,13 @@ struct ConversationView: View {
             } else {
                 if !currentNotice.isEmpty { notice(currentNotice) }
                 if !voiceActive {
+                    if let suggestion = store.suggestedMessage {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(suggestion.text).font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
+                            Text("Suggested · Send to use").font(.caption).foregroundStyle(ConversationColors.muted)
+                        }.accessibilityElement(children: .combine).accessibilityIdentifier("messageSuggestion")
+                        Divider().padding(.vertical, 6)
+                    }
                     ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize))
                         .frame(minHeight: 24, alignment: .topLeading)
                 }
@@ -545,8 +552,8 @@ struct ConversationView: View {
             if !voiceActive {
                 Button { Task { await store.send() } } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 32)).frame(width: 44, height: 44)
-                }.buttonStyle(.plain).accessibilityLabel("Send message").foregroundStyle(ConversationColors.accent)
-                    .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil)
+                }.buttonStyle(.plain).accessibilityLabel(store.suggestedMessage == nil ? "Send message" : "Send suggested message").foregroundStyle(ConversationColors.accent)
+                    .disabled((store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.suggestedMessage == nil) || store.saved.chat == nil)
             }
         }.foregroundStyle(ConversationColors.muted)
     }

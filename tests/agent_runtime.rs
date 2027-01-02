@@ -35,6 +35,21 @@ fn until(session: &mut AgentSession, predicate: impl Fn(&Event) -> bool) -> Even
 }
 
 #[test]
+fn codex_suggestion_is_separate_from_the_next_turn() {
+    let mut session = launch(Provider::Codex, None);
+    session.prompt("First turn", None).unwrap();
+    let Event::TurnCompleted { id, .. } = until(&mut session, |event| matches!(event, Event::TurnCompleted { .. })) else { panic!() };
+    session.suggest_next_message(&id, "suggestion-test").unwrap();
+    let Event::Other(result) = until(&mut session, |event| matches!(event, Event::Other(value) if value["id"] == "suggestion-test")) else { panic!() };
+    assert_eq!(result["result"]["text"], "Show me the test.");
+    assert!(session.state().turn.is_none());
+    session.prompt("My own next message", None).unwrap();
+    let Event::TurnCompleted { output, .. } = until(&mut session, |event| matches!(event, Event::TurnCompleted { .. })) else { panic!() };
+    assert!(!output.contains("Predict the human"));
+    session.stop().unwrap();
+}
+
+#[test]
 fn codex_questions_require_exact_answers_and_support_explicit_cancellation() {
     let mut session = launch(Provider::Codex, None);
     for prompt in [

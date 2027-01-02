@@ -26,6 +26,8 @@ struct Snapshot: Decodable {
     }
     struct Model: Decodable, Identifiable { var id: String; var name: String }
     struct Approval: Decodable { var id: String; var text: String }
+    struct Suggestion: Decodable { var id: String; var text: String }
+    var suggestion: Suggestion?
     struct Tool: Decodable { var at: Int; var label: String; var state: String; var detail: String }
     var tools: [Tool]?
     var chat: String
@@ -498,13 +500,23 @@ final class ConversationStore {
         var next = saved; next.pendingChats.removeAll { $0 == chat }
         try save(next); saved = next
     }
+    private var consumedSuggestion: String?
+    var suggestedMessage: Snapshot.Suggestion? {
+        guard connected, !busy, !voiceOn, !voiceStarting, snapshot?.chat == saved.chat,
+              snapshot?.canSend == true, snapshot?.approval == nil,
+              draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !saved.outbox.contains(where: { $0.chat == saved.chat }), snapshot?.queue?.isEmpty != false,
+              let suggestion = snapshot?.suggestion, !suggestion.text.isEmpty, suggestion.id != consumedSuggestion else { return nil }
+        return suggestion
+    }
     func send() async {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = (suggestedMessage?.text ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let chat = saved.chat, !text.isEmpty else { return }
         let item = OutboxMessage(chat: chat, text: text)
         var next = saved; next.outbox.append(item); next.drafts[chat] = nil
         do {
             try save(next); saved = next; pendingSave?.cancel(); pendingSave = nil
+            if snapshot?.chat == chat { consumedSuggestion = snapshot?.suggestion?.id }
             notice = ""
             Task { await flush(); await refresh() }
         }

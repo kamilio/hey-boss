@@ -1,5 +1,5 @@
-pub mod airplay;
 pub mod agent;
+pub mod airplay;
 pub mod chat_bash;
 pub mod context;
 pub mod delegate;
@@ -7,6 +7,7 @@ pub mod media;
 pub mod notebook;
 pub mod plugins;
 pub mod provider;
+pub mod suggestion;
 pub mod t3;
 
 use anyhow::{Context, Result};

@@ -3,6 +3,41 @@ import Security
 @testable import HeyConversation
 
 final class PersistenceTests: XCTestCase {
+    @MainActor func testEmptySendConsumesSuggestionAndKeepsExactTextInOutbox() async throws {
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false) }
+        store.saved.chat = "suggestion-chat"
+        store.connected = true
+        store.snapshot = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: [
+            "chat":"suggestion-chat", "voice":["phase":"idle","message":"Ready"], "revision":1,
+            "muted":false,"paused":false,"canPause":false,"canSend":true,"queuedSend":true,
+            "canSelectModel":true,"model":"test","models":[],"start":0,
+            "suggestion":["id":"completed-turn","text":"Fix it and test reconnecting."]
+        ]))
+        XCTAssertEqual(store.suggestedMessage?.text, "Fix it and test reconnecting.")
+        XCTAssertTrue(store.draft.isEmpty)
+        store.draft = "My own message"
+        XCTAssertNil(store.suggestedMessage)
+        store.draft = ""
+        store.connected = false
+        XCTAssertNil(store.suggestedMessage)
+        store.connected = true
+        await store.send()
+        await store.send()
+        XCTAssertEqual(store.saved.outbox.map(\.text), ["Fix it and test reconnecting."])
+        XCTAssertNil(store.suggestedMessage)
+        XCTAssertTrue(store.draft.isEmpty)
+        let saved = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+        XCTAssertEqual(saved.outbox.map(\.id), store.saved.outbox.map(\.id))
+        // A delayed poll repeating the consumed ID must not re-enable empty Send.
+        store.saved.outbox = []
+        XCTAssertNil(store.suggestedMessage)
+        store.snapshot?.suggestion = .init(id:"next-turn", text:"Show me the test.")
+        XCTAssertEqual(store.suggestedMessage?.text, "Show me the test.")
+        store.saved.chat = "another-chat"
+        XCTAssertNil(store.suggestedMessage)
+    }
     private var previousCache: Data?
     private var previousCredential: Data?
 

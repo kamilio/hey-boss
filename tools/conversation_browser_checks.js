@@ -50,6 +50,7 @@ const server=http.createServer((req,res)=>{
    }
    if(p.action==='state' && fixture.blockState){res.writeHead(503);res.end();return;}
    if(p.action==='state')Object.assign(r,{chat,queuedSend:true,serverQueue:!!fixture.serverQueue,queue:fixture.queue || [],queuePaused:!!fixture.queuePaused,canCancel:!!fixture.busy,turn:fixture.turn || chat,canSend:fixture.serverQueue || !fixture.busy,voice:{phase:fixture.busy?'thinking':'idle',detail:'Voice off'},start:0,end:fixture.messages.get(chat).length,revision:fixture.revision,messages:fixture.messages.get(chat),tools:[],visuals:[],heading:'Start a conversation'});
+   if(p.action==='state')r.suggestion=fixture.suggestion || null;
    if(p.action==='cancel'){if(p.message!==(fixture.turn || chat))r.stale=true;else{fixture.busy=false;fixture.queuePaused=true;}}
    if(p.action==='cancel_queued')fixture.queue=fixture.queue.filter(item=>item.id!==p.message);
    if(p.action==='resume_queue'){fixture.queuePaused=false;const next=fixture.queue.shift();if(next){fixture.messages.get(chat).push({speaker:'You',text:next.text});fixture.busy=true;fixture.turn=next.id;fixture.revision++;}}
@@ -95,7 +96,7 @@ const server=http.createServer((req,res)=>{
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;
  try {
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]) {
-   for(const file of ['conversation_render_checks.js','conversation_presentation_checks.js','conversation_slides_checks.js','conversation_stream_checks.js','conversation_push_checks.js','conversation_model_checks.js','conversation_safari_checks.js','conversation_orientation_checks.js','conversation_recovery_checks.js','conversation_tool_checks.js','conversation_navigation_checks.js','conversation_cached_chats_checks.js','conversation_transport_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js','conversation_attachment_checks.js','conversation_cache_checks.js','conversation_cache_update_checks.js']) {
+   for(const file of ['conversation_suggestion_checks.js','conversation_render_checks.js','conversation_presentation_checks.js','conversation_slides_checks.js','conversation_stream_checks.js','conversation_push_checks.js','conversation_model_checks.js','conversation_safari_checks.js','conversation_orientation_checks.js','conversation_recovery_checks.js','conversation_tool_checks.js','conversation_navigation_checks.js','conversation_cached_chats_checks.js','conversation_transport_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js','conversation_attachment_checks.js','conversation_cache_checks.js','conversation_cache_update_checks.js']) {
     const browser=await engine.launch(name==='chrome'?{channel:'chrome',headless:true}:{headless:true});
     try {
      for(const key of Object.keys(fixture))delete fixture[key];fixture.browser=name;

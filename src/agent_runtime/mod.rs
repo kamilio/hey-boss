@@ -773,6 +773,20 @@ impl AgentSession {
             Err(io::Error::other("Provider does not have native goals"))
         }
     }
+    /// The response arrives through Event::Other without blocking turn input.
+    pub fn suggest_next_message(&mut self, expected_turn: &str, request_id: &str) -> io::Result<()> {
+        self.ready()?;
+        if self.provider != Provider::Codex || self.turn.is_some() {
+            return Err(io::Error::other("Suggestions require an idle Codex thread"));
+        }
+        self.send(&json!({"jsonrpc":"2.0","id":request_id,"method":"thread/sample","params":{
+            "threadId":self.session.as_ref().unwrap().id,"expectedTurnId":expected_turn,
+            "prompt":include_str!("../../assets/conversation-suggestion.md"),"effort":"low","turnTrigger":"automation"
+        }}))
+    }
+    pub fn cancel_suggestion(&mut self, request_id: &str) -> io::Result<()> {
+        self.send(&json!({"jsonrpc":"2.0","id":format!("cancel-{request_id}"),"method":"thread/sample/cancel","params":{"requestId":request_id}}))
+    }
     pub fn receive(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
         self.normalize_pending()?;
         self.check_prompt_ack()?;

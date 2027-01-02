@@ -27,6 +27,37 @@ fn resources() -> PathBuf {
 fn msg(s: &str) -> Value {
     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":s}]})
 }
+#[tokio::test]
+async fn suggestion_uses_context_without_writing_or_enabling_tools() -> Result<()> {
+    let tmp = scratch();
+    let root = tmp.path();
+    let state = root.join("suggestion.json");
+    {
+        let mut book = hey_boss_conversation::notebook::Notebook::open(&state, &json!([]))?;
+        book.push(json!({"role":"user","content":"Find why retries duplicate messages"}))?;
+        book.push(json!({"role":"assistant","content":"Retries allocate a new ID."}))?;
+    }
+    let before = fs::read(state.with_extension("jsonl"))?;
+    let (url, server) = mock(vec![msg("Fix it and test reconnecting.")]).await?;
+    let result = hey_boss_conversation::suggestion::sample(&reqwest::Client::new(), &url, root, root, &state, "gpt-6.2-sol").await?;
+    assert_eq!(result.as_deref(), Some("Fix it and test reconnecting."));
+    let requests = server.await??;
+    assert_eq!(requests[0]["tools"], json!([]));
+    assert_eq!(requests[0]["store"], false);
+    assert_eq!(requests[0]["input"][1]["content"], "Retries allocate a new ID.");
+    assert_eq!(requests[0]["input"][2]["content"], include_str!("../../conversation-suggestion.md"));
+    assert_eq!(before, fs::read(state.with_extension("jsonl"))?);
+    Ok(())
+}
+#[test]
+fn suggestion_rejects_tool_calls_empty_and_automatic_messages() {
+    use hey_boss_conversation::suggestion::text;
+    for value in [json!({"content":""}),json!({"content":"..."}),json!({"content":"Delegated task done"}),
+        json!({"content":"Update on pull request #42"}),json!({"content":"one\ntwo"}),
+        json!({"content":"word ".repeat(20)}),json!({"content":"Send it","tool_calls":[{}]})] {
+        assert_eq!(text(&value), None);
+    }
+}
 fn tool(name: &str, args: Value) -> Value {
     json!({"type":"function_call","call_id":"call_1","name":name,"arguments":args.to_string()})
 }
