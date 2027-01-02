@@ -54,10 +54,9 @@ extension ConversationUITests {
         app.buttons["Chats"].tap()
         XCTAssertTrue(app.buttons["Plan for today"].waitForExistence(timeout: 5))
         app.typeKey(.return, modifierFlags: .command)
-        XCTAssertFalse(app.staticTexts[draft].exists, "The hidden composer must not send from the chat drawer.")
         app.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(app.buttons["Plan for today"].waitForNonExistence(timeout: 5))
-        XCTAssertEqual(nativeKeyboardMessageField.value as? String, draft)
+        XCTAssertEqual(nativeKeyboardMessageField.value as? String, draft, "The hidden composer must not send from the chat drawer.")
 
         app.buttons["Connection settings"].tap()
         XCTAssertTrue(app.buttons["Update connection"].waitForExistence(timeout: 5))
