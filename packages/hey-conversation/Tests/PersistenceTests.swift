@@ -101,7 +101,8 @@ final class PersistenceTests: XCTestCase {
         await store.send()
         try await waitForConversation(store) { store.saved.outbox.isEmpty && store.replyActive }
         _ = try await fixture(["externalStop": true])
-        await store.refresh()
+        // A send-triggered poll may still be finishing; refresh coalesces it.
+        try await waitForConversation(store) { store.snapshot?.turn == nil && !store.replyActive }
         XCTAssertNil(store.snapshot?.turn)
         XCTAssertNil(store.responseStatus, "An external Stop must not leave Sending forever.")
     }
