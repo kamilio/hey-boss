@@ -519,7 +519,12 @@ fn handle(
             }
         };
     }
-    if p["action"] != "upload" && body.len() > 65536 {
+    let limit = match p["action"].as_str() {
+        Some("upload") => limit,
+        Some("exchange") => 256 * 1024,
+        _ => 65536,
+    };
+    if body.len() > limit {
         return reply(req, 413, "text/plain", vec![], None, None);
     }
     // Never forward a browser-supplied daemon command.
@@ -992,17 +997,30 @@ mod tests {
     }
 
     #[test]
-    fn only_authenticated_uploads_may_exceed_the_small_request_limit() {
+    fn only_authenticated_uploads_and_exchanges_may_exceed_the_small_request_limit() {
         let release = Release::new(b"{}", false);
         let directory = tempfile::tempdir_in(".").unwrap();
         let socket = directory.path().join("absent.sock");
         for (action, size, cookie, forwarded) in [
             ("upload", 70000, "secret", true),
-            ("send", 70000, "secret", false),
-            ("upload", 8 * 1024 * 1024, "secret", false),
+            ("upload", 8 * 1024 * 1024 - 1024, "secret", true),
+            ("upload", 8 * 1024 * 1024 - 1023, "secret", false),
             ("upload", 70000, "wrong", false),
+            ("exchange", 65537, "secret", true),
+            ("exchange", 175000, "secret", true),
+            ("exchange", 256 * 1024, "secret", true),
+            ("exchange", 256 * 1024 + 1, "secret", false),
+            ("exchange", 256 * 1024, "wrong", false),
+            ("exchange", 256 * 1024, "", false),
+            ("send", 65536, "secret", true),
+            ("send", 65537, "secret", false),
+            ("state", 65537, "secret", false),
+            ("list", 65537, "secret", false),
+            ("unknown", 65537, "secret", false),
         ] {
-            let body = json!({"action":action,"data":"a".repeat(size)}).to_string();
+            let overhead = json!({"action":action,"data":""}).to_string().len();
+            let body = json!({"action":action,"data":"a".repeat(size - overhead)}).to_string();
+            assert_eq!(body.len(), size);
             let request = tiny_http::TestRequest::new()
                 .with_method(Method::Post)
                 .with_path("/api")
@@ -1019,9 +1037,13 @@ mod tests {
                 &release,
             );
             if forwarded {
-                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    io::ErrorKind::NotFound,
+                    "{action}: {size} bytes"
+                );
             } else {
-                assert!(result.is_ok());
+                assert!(result.is_ok(), "{action}: {size} bytes");
             }
         }
     }
