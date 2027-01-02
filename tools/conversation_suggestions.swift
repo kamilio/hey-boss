@@ -27,6 +27,17 @@ func audit() {
     precondition((phone("state", ["chat":phoneID])["suggestion"] as? [String:String])?["text"] == "Fix it and test reconnecting.", "Phone polling must retain the prediction")
     precondition(sessions.current === desktop, "Phone predictions must not switch the Mac chat")
     background.stop("Audit finished")
+    let nextTurn = UUID().uuidString
+    _ = phone("send", ["chat":phoneID,"message":nextTurn,"text":"Thanks"])
+    let emptyWire = Pipe(); background.process = Process(); background.writer = emptyWire.fileHandleForWriting
+    background.event(["AgentAccepted":["message":nextTurn]])
+    background.event(["TurnCompleted":["status":"Completed","output":"You're welcome."]])
+    background.event(["Suggestion":["message":turnID,"text":"Late prediction"]])
+    precondition(background.process != nil, "A stale result must not retire a new prediction")
+    background.event(["Suggestion":["message":nextTurn,"text":""]])
+    precondition(background.process == nil, "Empty predictions must release idle agents")
+    precondition(phone("state", ["chat":phoneID])["suggestion"] is NSNull)
+    background.stop("Audit finished")
     let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent("current.json"))
     let wire = Pipe(); chat.process = Process(); chat.writer = wire.fileHandleForWriting
     func call(_ action: String, _ fields: [String:Any] = [:]) -> [String:Any] {
@@ -62,5 +73,5 @@ func audit() {
     chat.clearTurns()
     precondition(call("state")["suggestion"] is NSNull)
     chat.window.orderOut(nil)
-    print("Native suggestions passed: stale result, empty Send, exact text, duplicate Send, new turn and chat reset")
+    print("Native suggestions passed: background phone lifetime and polling, empty prediction cleanup, stale result, empty Send, exact text, duplicate Send, new turn and chat reset")
 }
