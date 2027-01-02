@@ -16,7 +16,7 @@ command -v zsign >/dev/null || { echo 'Install the local signer: brew install zs
 
 umask 077
 staging=$(mktemp -d "$PWD/.build/signing.XXXXXX")
-trap 'rm -rf "$staging"' EXIT
+trap 'rm -rf "$staging"; rm -f .build/signed-Info.plist' EXIT
 unzip -q .build/HeyConversation.ipa -d "$staging/app"
 app="$staging/app/Payload/HeyConversation.app"
 nested=()
@@ -78,4 +78,7 @@ require('node:assert/strict').deepEqual(plist(process.argv[2]), plist(process.ar
 JS
 unzip -tq "$staging/HeyConversation-signed.ipa"
 mv "$staging/HeyConversation-signed.ipa" .build/HeyConversation-signed.ipa
-node install/publish.mjs "$(command -v hey-boss)" "$app/Info.plist"
+cp "$app/Info.plist" .build/signed-Info.plist
+rm -rf "$staging"
+node install/publish.mjs "$(command -v hey-boss)" .build/signed-Info.plist
+rm .build/signed-Info.plist
