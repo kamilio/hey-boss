@@ -58,8 +58,8 @@ enum ReadAloudError: LocalizedError {
             if let url = item as? URL { return try await resolve(url.absoluteString) }
             if let text = item as? String { return try await resolve(text) }
         }
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-            let item = try await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier)
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.text.identifier) {
+            let item = try await provider.loadItem(forTypeIdentifier: UTType.text.identifier)
             try Task.checkCancellation()
             if let text = item as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return try await resolve(text) }
             if let text = item as? NSAttributedString, !text.string.isEmpty { return try await resolve(text.string) }

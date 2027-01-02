@@ -53,6 +53,9 @@ import SwiftUI
         item.attachments = [NSItemProvider(item: "Shared provider text" as NSString, typeIdentifier: UTType.plainText.identifier)]
         let result = try await ReadAloudContent.resolve(items: [item])
         XCTAssertEqual(result.text, "Shared provider text")
+        item.attachments = [NSItemProvider(item: "Generic shared text" as NSString, typeIdentifier: UTType.text.identifier)]
+        let generic = try await ReadAloudContent.resolve(items: [item])
+        XCTAssertEqual(generic.text, "Generic shared text")
         for input in ["  ", "file:///etc/passwd", "javascript:alert(1)", String(repeating: "a", count: 100_001)] {
             do { _ = try await ReadAloudContent.resolve(input); XCTFail("Invalid input accepted") }
             catch { XCTAssertTrue(error is ReadAloudError, "\(error)") }
