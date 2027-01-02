@@ -75,6 +75,7 @@ struct ReadAloudView: View {
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Read Aloud").navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(colorScheme, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done", action: close).fontWeight(.semibold) } }
         }
         .tint(Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.63, green: 0.69, blue: 1, alpha: 1) : UIColor(red: 0.275, green: 0.333, blue: 0.71, alpha: 1) }))
