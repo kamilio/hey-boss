@@ -305,6 +305,7 @@ final class VoiceAudio {
         reportPlayback(true)
     }
     func stop() {
+        if replyRoute != nil { replyRoute = [] }
         microphone.mute(true)
         guard !stopped else { return }
         stopped = true; epoch += 1; player.stop()

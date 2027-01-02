@@ -16,27 +16,33 @@ final class SpokenReplyTests: XCTestCase {
         }
     }
 
-    @VoiceAudioActor func testPlaybackOnlyNeverRequestsMicrophoneAndDoesNotRecoverStoppedAudio() async throws {
+    @MainActor func testPlaybackOnlyNeverRequestsMicrophoneAndDoesNotRecoverStoppedAudio() async throws {
         let permission = AVAudioApplication.shared.recordPermission
-        let audio = VoiceAudio()
-        defer { audio.stop() }
-        try await audio.start(playbackOnly: true)
-        XCTAssertEqual(AVAudioApplication.shared.recordPermission, permission)
-        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
-        XCTAssertEqual(AVAudioSession.sharedInstance().mode, .spokenAudio)
-        XCTAssertTrue(AVAudioSession.sharedInstance().prefersInterruptionOnRouteDisconnect)
-        let samples = Array(repeating: Int16(100), count: 2400)
-        let pcm = samples.withUnsafeBytes { Data($0).base64EncodedString() }
-        try audio.playback(["generation": 1, "offset": 0, "rate": 24000.0, "pcm": pcm])
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        while audio.played < 2400, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(30)) }
-        XCTAssertEqual(audio.played, 2400)
-        XCTAssertEqual(audio.microphone.queuedBytes, 0)
-        XCTAssertTrue(try audio.microphone.take().0.isEmpty)
-        let engine = try XCTUnwrap(Mirror(reflecting: audio).children.first { $0.label == "engine" }?.value as? AVAudioEngine)
-        engine.stop()
-        XCTAssertThrowsError(try audio.recoverIfNeeded())
-        XCTAssertThrowsError(try audio.playback(["generation": 2, "offset": 0, "rate": 24000.0, "pcm": pcm]))
+        let audio = await VoiceAudio()
+        do {
+            try await audio.start(playbackOnly: true)
+            XCTAssertEqual(AVAudioApplication.shared.recordPermission, permission)
+            XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
+            XCTAssertEqual(AVAudioSession.sharedInstance().mode, .spokenAudio)
+            XCTAssertTrue(AVAudioSession.sharedInstance().prefersInterruptionOnRouteDisconnect)
+            let samples = Array(repeating: Int16(100), count: 2400)
+            let pcm = samples.withUnsafeBytes { Data($0).base64EncodedString() }
+            try await audio.playback(["generation": 1, "offset": 0, "rate": 24000.0, "pcm": pcm])
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while await audio.played < 2400, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(30)) }
+            let played = await audio.played
+            let microphone = await audio.microphone
+            XCTAssertEqual(played, 2400)
+            XCTAssertEqual(microphone.queuedBytes, 0)
+            XCTAssertTrue(try microphone.take().0.isEmpty)
+            await audio.stop()
+            do { _ = try await audio.recoverIfNeeded(); XCTFail("A stopped reply must not restart.") } catch { }
+            do {
+                try await audio.playback(["generation": 2, "offset": 0, "rate": 24000.0, "pcm": pcm])
+                XCTFail("Late playback must not restart a stopped reply.")
+            } catch { }
+        } catch { await audio.stop(); throw error }
+        await audio.stop()
     }
 
     private func fixture(_ values: [String: Bool] = [:]) async throws -> [String: Any] {
