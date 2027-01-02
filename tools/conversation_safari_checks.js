@@ -149,6 +149,7 @@ async (page,fixture={}) => {
     await route.fulfill({response,body:(await response.text())+"\n("+mock.toString()+")();"});
   });
   await page.setViewportSize({width:390,height:844});
+  await page.clock.install();
   await page.goto(origin+'/');
   await page.waitForFunction(()=>document.querySelector('#status').textContent==='Ready' && navigator.mediaDevices.getUserMedia.toString().includes('createOscillator'));
   await page.getByRole("heading",{name:"Work with Codex"}).waitFor();
@@ -222,8 +223,24 @@ async (page,fixture={}) => {
   await page.waitForFunction(()=>starting?.muted && starting.input.length===0);
   if(requests.includes('exchange') || !await page.locator('#processing').isVisible())
     throw Error('Waiting for voice must show progress without capturing audio');
+  while(!releaseStart)await page.waitForTimeout(25);
+  const suspendedStart=await page.evaluate(async()=>{
+    window.startContext=starting.ctx;window.startMic=testMic;
+    await starting.ctx.suspend();
+    return starting.id;
+  });
+  // Let the suspension event finish before startup installs its state handler.
+  await page.waitForTimeout(100);
   releaseStart();
   await page.getByRole("button",{name:"End voice"}).waitFor();
+  await page.getByRole('button',{name:'Resume voice',exact:true}).waitFor();
+  if(!await page.evaluate(id=>voice?.id===id && voice.ctx===startContext && testMic===startMic && voice.ctx.state==='suspended',suspendedStart))
+    throw Error('Suspension during the held start lost its audio context or session');
+  await page.getByRole('button',{name:'Resume voice',exact:true}).click();
+  await page.waitForFunction(id=>voice?.id===id && voice.ctx===startContext && testMic===startMic && voice.ctx.state==='running' && !voice.interrupted && !voice.disconnected,suspendedStart);
+  if(requests.filter(action=>action==='start').length!==1 || requests.includes('stop'))
+    throw Error('Resuming a context suspended during startup restarted the voice session');
+  await page.evaluate(()=>{delete window.startContext;delete window.startMic;});
   await page.waitForFunction(()=>voice && snapshot?.mine && !$('empty').checkVisibility());
   if(await page.getByRole("heading",{name:"Work with Codex"}).isVisible()) throw Error("An active conversation still offered to start one");
   if(await page.evaluate(()=>window.screenLocks)!==1) throw Error("Foreground voice did not request the screen");
@@ -239,7 +256,7 @@ async (page,fixture={}) => {
           paused=['paused','held','paused-muted'].includes(state); muted=state.includes('muted'); held=['held','recording-thinking'].includes(state);
           approval=state.startsWith('approval')?{id:'layout',text:'Allow this action?'}:null;
           await page.evaluate(()=>refresh());
-          await page.locator('#draft').fill(state==='recording'?'First line\nA longer follow-up question\nThird line':'');
+          await page.locator('#draft').fill(['recording','thinking'].includes(state)?'First line\nA longer follow-up question\nThird line':'');
           const problem=await page.evaluate(state=>{
             const dock=$('dock').getBoundingClientRect();
             const controls=[...$('composer').querySelectorAll('button')].filter(el=>el.getClientRects().length);
@@ -250,7 +267,11 @@ async (page,fixture={}) => {
               if(r.left<dock.left || r.right>dock.right || r.height<44 || r.width<44)return 'clipped '+controls[i].id;
               if(rects.slice(i+1).some(b=>r.left<b.right && r.right>b.left && r.top<b.bottom && r.bottom>b.top))return 'overlap '+controls[i].id;
             }
-            if($('send').disabled!==!$('draft').value.trim())return 'empty send';
+            const payload=!!$('draft').value.trim(), stop=snapshot.canCancel && !payload;
+            if($('cancel'))return 'separate stop control';
+            if($('send').disabled!==(!payload && !stop))return 'incorrect primary action availability';
+            if(stop && $('send').ariaLabel!=='Stop reply')return 'missing primary stop action';
+            if(payload && !$('send').title.startsWith(snapshot.canCancel?'Queue message':'Send message'))return 'incorrect primary send action';
             if(snapshot.paused && $('pause').ariaLabel!=='Resume reply')return 'missing resume';
             const expected={starting:'thinking',decoding:'thinking',thinking:'thinking',listening:'mic',recording:'mic','recording-thinking':'mic',held:'mic',speaking:'speaker',paused:'pause',muted:'muted',approval:'approval','muted-recording':'muted','paused-muted':'muted','approval-muted':'approval'}[state];
             const processing=['starting','decoding','thinking','recording-thinking'].includes(state);
@@ -588,11 +609,38 @@ async (page,fixture={}) => {
   if(requests.filter(a=>a==="start").length!==starts) throw Error("Voice started in a different chat");
   await page.evaluate(()=>window.holdMic=false);
   phase='listening';
-  await page.getByRole("button",{name:"Start voice"}).click();
-  await page.getByRole("button",{name:"End voice"}).waitFor();
-  await page.evaluate(()=>voice.mic.port.onmessage=null);
-  await page.getByText("No microphone audio. Tap Start voice to reconnect.").waitFor({timeout:12000});
-  if(await page.evaluate(()=>!!voice || window.testMic.readyState!=="ended")) throw Error("An unresponsive microphone left voice running");
+  for(const blocked of ['disconnected','buffered',null]) {
+    await page.getByRole('button',{name:'Start voice',exact:true}).click();
+    await page.waitForFunction(()=>voice && snapshot.mine && !voice.muted);
+    if(blocked==='disconnected') {
+      offline=true;
+      await page.evaluate(()=>dispatchEvent(new Event('offline')));
+      await page.waitForFunction(()=>voice.disconnected);
+    }
+    if(blocked==='buffered')backpressure=true;
+    const stalledSession=await page.evaluate(buffered=>{
+      if(buffered)for(let i=0;i<3;i++)voice.mic.port.onmessage({data:new ArrayBuffer(5120)});
+      voice.mic.port.onmessage=null;
+      captureActive(voice);
+      return voice.id;
+    },blocked==='buffered');
+    if(blocked==='buffered')await page.waitForFunction(()=>voice.packet);
+    await page.clock.runFor(8100);
+    if(blocked) {
+      if(!await page.evaluate(({id,blocked})=>voice?.id===id && testMic.readyState==='live' &&
+          (blocked==='disconnected'?voice.disconnected:!!(voice.packet || voice.input.length || voice.blocks.length)),{id:stalledSession,blocked}))
+        throw Error('The capture watchdog discarded '+blocked+' audio at its first deadline');
+      offline=false;backpressure=false;
+      await page.evaluate(()=>dispatchEvent(new Event('online')));
+      await page.waitForFunction(()=>!voice || (!voice.disconnected && !voice.packet && !voice.input.length && !voice.blocks.length));
+      await page.clock.runFor(8100);
+    }
+    await page.getByText('No microphone audio. Tap Start voice to reconnect.').waitFor({timeout:2000});
+    if(await page.evaluate(()=>!!voice || testMic.readyState!=='ended'))
+      throw Error('An unresponsive microphone left voice running after '+(blocked || 'connected')+' recovery');
+    await page.waitForFunction(()=>!stopping);
+    await page.evaluate(()=>refresh());
+  }
   await page.requestGC();
   if (await page.evaluate(()=>!!window.finishedCall.deref())) throw Error("Safari retained a finished voice call");
   const beforeLoad=requests.filter(a=>a==='start').length;
