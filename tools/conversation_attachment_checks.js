@@ -13,7 +13,7 @@ async (page, fixture) => {
  await page.waitForFunction(()=>document.querySelector('#visualViewer').open);
  await page.keyboard.press('Escape');
  fixture.offline=true;
- await page.getByRole('button',{name:'Send message',exact:true}).click();
+ await page.locator('#send').click();
  await page.waitForFunction(()=>!connected);
  await page.reload({waitUntil:'domcontentloaded'});
  if(await page.locator('#outbox article').count()!==1)throw Error('Offline reload lost file-only message');
@@ -22,7 +22,7 @@ async (page, fixture) => {
  for(let i=0;i<100 && !fixture.accepted.size;i++)await page.waitForTimeout(100);
  if(fixture.accepted.size!==1)throw Error('File-only message did not reach server');
  await page.reload({waitUntil:'domcontentloaded'});fixture.offline=false;
- await page.waitForFunction(()=>!document.querySelector('#outbox').children.length && connected);
+ await page.waitForFunction(()=>queued().length===0 && connected);
  if(fixture.accepted.size!==1 || fixture.attempts!==2 || fixture.files.size!==2)throw Error('Upload/send retry was not idempotent');
  if(fixture.messages.get(first)[0].files.length!==2 || fixture.messages.get(second).length)throw Error('Files reached wrong conversation');
  await page.getByRole('button',{name:'Open attachment: photo.png',exact:true}).click();
@@ -35,9 +35,9 @@ async (page, fixture) => {
  fixture.busy=true;await page.waitForFunction(()=>!snapshot.canSend);
  await page.locator('#filePicker').setInputFiles({name:'background.txt',mimeType:'text/plain',buffer:Buffer.from('Background file')});
  await page.waitForFunction(()=>document.querySelectorAll('.file-chip').length===1 && !addingFiles);
- await page.getByRole('button',{name:'Send message',exact:true}).click();
+ await page.locator('#send').click();
  await page.evaluate(id=>switchConversation('open',{chat:id}),second);fixture.busy=false;
- await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+ await page.waitForFunction(()=>queued().length===0);
  if(fixture.messages.get(first).at(-1).files[0].name!=='background.txt' || await page.evaluate(()=>chat)!==second)throw Error('Background attachment changed selection or destination');
  await other.close();
  await page.locator('#filePicker').setInputFiles({name:'too-big.txt',mimeType:'text/plain',buffer:Buffer.alloc(5*1024*1024+1)});

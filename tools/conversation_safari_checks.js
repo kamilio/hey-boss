@@ -153,7 +153,7 @@ async (page,fixture={}) => {
   await page.goto(origin+'/');
   await page.waitForFunction(()=>document.querySelector('#status').textContent==='Ready' && navigator.mediaDevices.getUserMedia.toString().includes('createOscillator'));
   await page.getByRole("heading",{name:"Work with Codex"}).waitFor();
-  await page.getByPlaceholder("Message Codex…").waitFor();
+  await page.getByRole('textbox',{name:'Message',exact:true}).waitFor();
   for (const colorScheme of ["light", "dark"]) {
     await page.emulateMedia({colorScheme});
     for (const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1440,900]]) {
@@ -271,7 +271,7 @@ async (page,fixture={}) => {
             if($('cancel'))return 'separate stop control';
             if($('send').disabled!==(!payload && !stop))return 'incorrect primary action availability';
             if(stop && $('send').ariaLabel!=='Stop reply')return 'missing primary stop action';
-            if(payload && !$('send').title.startsWith(snapshot.canCancel?'Queue message':'Send message'))return 'incorrect primary send action';
+            if(payload && $('send').ariaLabel!==(snapshot.canCancel?'Queue message after this reply':'Send message'))return 'incorrect primary send action';
             if(snapshot.paused && $('pause').ariaLabel!=='Resume reply')return 'missing resume';
             const expected={starting:'thinking',decoding:'thinking',thinking:'thinking',listening:'mic',recording:'mic','recording-thinking':'mic',held:'mic',speaking:'speaker',paused:'pause',muted:'muted',approval:'approval','muted-recording':'muted','paused-muted':'muted','approval-muted':'approval'}[state];
             const processing=['starting','decoding','thinking','recording-thinking'].includes(state);

@@ -32,7 +32,7 @@ async page=>{
       pages.push({chat,revision:p.revision,rows:result.messages?.length,from:result.messageStart});
       if(holdState){holdState=false;stateHeld();await new Promise(resolve=>releaseState=resolve);}
     }
-    if(p.action==='send'){sends.push(p);messages.get(chat).push({speaker:'You',text:p.text});result.accepted=p.message;}
+    if(p.action==='queue'){sends.push(p);messages.get(chat).push({speaker:'You',text:p.text});result.accepted=p.message;}
     await route.fulfill({json:result});
   });
   const switchTo=id=>page.evaluate(id=>switchConversation('open',{chat:id}),id);

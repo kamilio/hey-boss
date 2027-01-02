@@ -9,7 +9,7 @@ async (page,fixture)=>{
   await page.waitForFunction(()=>connected && !!navigator.serviceWorker.controller && document.querySelector('#offlineNotice').hidden);
   const field=page.getByRole('textbox',{name:'Message'});
   for(const text of ['Queued before release.','Second queued message.']){
-    await field.fill(text);await page.getByRole('button',{name:'Send message'}).click();
+    await field.fill(text);await page.locator('#send').click();
   }
   await field.fill('Draft survives a release.');
   const stored=await page.evaluate(()=>Object.fromEntries(Object.entries(localStorage).filter(([key])=>key.startsWith('conversation-send:'))));
@@ -45,7 +45,7 @@ async (page,fixture)=>{
   if(JSON.stringify(await page.evaluate(()=>Object.fromEntries(Object.entries(localStorage).filter(([key])=>key.startsWith('conversation-send:')))))!==JSON.stringify(stored))
     throw Error('Release rewrote queued message identifiers or content');
   fixture.busy=false;
-  await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+  await page.waitForFunction(()=>queued().length===0);
   if(fixture.attempts!==2 || [...fixture.accepted.values()].join('|')!=='Queued before release.|Second queued message.' || fixture.messages.get(chat).length!==2)
     throw Error('Release recovery duplicated, reordered, or lost queued messages');
   if(await field.inputValue()!=='Draft survives a release.')throw Error('Recovered sends cleared the unsent draft');

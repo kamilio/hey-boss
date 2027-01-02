@@ -9,7 +9,7 @@ async (page, fixture) => {
   // WebKit simulates a lost Mac connection; Chrome also disables browser networking.
   const disconnect=async offline=>{fixture.offline=offline;if(fixture.browser==='chrome')await context.setOffline(offline);};
   const field=page.getByRole('textbox',{name:'Message'});
-  const send=async text=>{await field.fill(text);await page.getByRole('button',{name:'Send message'}).click();};
+  const send=async text=>{await field.fill(text);await page.locator('#send').click();};
   await page.evaluate(()=>{window.originalSet=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k.startsWith('conversation-send:'))throw new DOMException('Full','QuotaExceededError');return window.originalSet.call(this,k,v);};});
   await send('First-use storage failure.');
   if(await field.inputValue()!=='First-use storage failure.' || !await page.locator('#notice').textContent() || accepted.size)
@@ -29,7 +29,7 @@ async (page, fixture) => {
   if(accepted.size || fixture.attempts || await page.locator('#outbox article').count()!==1)
     throw Error('First connection silently delivered an unassigned message');
   await page.getByRole('button',{name:'Send here',exact:true}).click();
-  await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+  await page.waitForFunction(()=>queued().length===0);
   if(accepted.size!==1 || messages.get(first)[0]?.text!=='Queued before knowing the chat.' || messages.get(second).length)
     throw Error('Explicit Send here did not bind the unassigned message to the current chat');
   accepted.clear();messages.get(first).length=0;fixture.attempts=0;
@@ -50,7 +50,7 @@ async (page, fixture) => {
   await page.waitForFunction(()=>connected);
   if(fixture.attempts!==0) throw Error('Busy Mac received a queued send');
   fixture.busy=false;
-  await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+  await page.waitForFunction(()=>queued().length===0);
   if([...accepted.values()].join('|')!=='First queued message.|Second queued message.' || await field.inputValue()!=='An unsent draft.') throw Error('Reconnect reordered messages or erased the draft');
   // The Mac accepts the message, but its acknowledgement never reaches the browser.
   fixture.loseReply=true;await send('Lost acknowledgement.');
@@ -58,12 +58,12 @@ async (page, fixture) => {
   await disconnect(true);await page.reload({waitUntil:'domcontentloaded'});
   if(await page.locator('#outbox article').count()!==1) throw Error('Lost acknowledgement dropped the queued message');
   await disconnect(false);
-  await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+  await page.waitForFunction(()=>queued().length===0);
   if(accepted.size!==3 || fixture.attempts!==4) throw Error('Acknowledgement retry duplicated a message');
   // Desktop selection changes cannot redirect this tab or its queued message.
   await disconnect(true);await send('Belongs to first chat.');
   fixture.chat=second;fixture.revision++;await disconnect(false);
-  await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+  await page.waitForFunction(()=>queued().length===0);
   if(await page.evaluate(()=>snapshot.chat)!==first || messages.get(second).length || accepted.size!==4) throw Error('Desktop selection redirected the phone');
   if(messages.get(first).at(-1).text!=='Belongs to first chat.') throw Error('Original chat did not receive its queued message');
   // Two open tabs share the outbox and must not race its writes or sends.
@@ -73,8 +73,8 @@ async (page, fixture) => {
   await other.waitForFunction(()=>!!snapshot);
   if(await other.locator('#outbox article').count()!==1) throw Error('Second tab cannot see the queue');
   const before=fixture.attempts;fixture.busy=false;
-  await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
-  await other.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+  await page.waitForFunction(()=>queued().length===0);
+  await other.waitForFunction(()=>queued().length===0);
   if(fixture.attempts-before!==1 || accepted.size!==5) throw Error('Two tabs submitted the same queue item');
   await other.close();
   // A full/unavailable browser store must keep the text visible instead of claiming success.

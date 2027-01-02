@@ -17,7 +17,7 @@ async (page,fixture)=>{
   if(fixture.attempts || await page.locator('#outbox article').count()!==1)throw Error('Failed retry duplicated or dropped the queued message');
   fixture.failAsset=null;
   await page.getByRole('button',{name:'Retry connection',exact:true}).click();
-  await page.waitForFunction(()=>connected && !document.querySelector('#outbox').children.length,{},{timeout:10000});
+  await page.waitForFunction(()=>connected && queued().length===0,{},{timeout:10000});
   if(fixture.attempts!==1 || fixture.messages.get(chat).length!==1 || fixture.messages.get(chat)[0].text!=='Hi')
     throw Error('Transport recovery did not deliver the saved message exactly once');
   if(await page.locator('#connectionStatus').isVisible() || await page.locator('#remoteNotice').isVisible())throw Error('Recovery left connection signposting visible');

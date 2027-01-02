@@ -12,6 +12,7 @@
 <svg class="icons" aria-hidden="true"><defs>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7z"/></symbol>
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path d="M12 17V7m-4 4 4-4 4 4" stroke="var(--solid)"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></symbol>
   <symbol id="i-skip" viewBox="0 0 24 24"><path d="m5 5 11 7-11 7zM19 5v14"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
@@ -76,7 +77,7 @@
 </section>
 <main id="timeline">
   <div id="empty" hidden><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 14v4m5-9v14m5-20v26m6-22v18m5-14v10m5-8v6"/></svg><h1></h1><p></p></div>
-  <button class="button" id="earlier" hidden>Earlier messages</button><div id="messages"></div><section id="outbox" aria-label="Queued messages"></section>
+  <button class="button" id="earlier" hidden>Earlier messages</button><div id="messages"></div><p id="responseStatus" role="status" hidden><span></span><button type="button" class="icon-button" id="responseStop" aria-label="Stop reply" title="Stop reply" hidden><svg><use href="#i-stop"/></svg></button></p><section id="outbox" aria-label="Queued messages"></section>
   <button type="button" class="icon-button" hidden id="resumeQueue" aria-label="Resume queue" title="Resume queue"><svg><use href="#i-play"/></svg></button>
   <button class="button" id="latest" hidden>Back to latest</button>
 </main>
@@ -94,11 +95,10 @@
     <button type="button" class="icon-button" id="speakReplies" aria-label="Speak replies" aria-pressed="false" title="Speak replies · Off" disabled><svg><use href="#i-speaker-off"/></svg></button>
     <button type="button" class="icon-button" hidden id="mute" aria-label="Mute microphone"><svg><use href="#i-mic"/></svg></button>
     <button type="button" class="icon-button" hidden id="pause" aria-label="Pause reply"><svg><use href="#i-pause"/></svg></button>
-    <button type="button" class="icon-button" hidden id="cancel" aria-label="Stop reply" title="Stop reply"><svg><use href="#i-stop"/></svg></button>
     <button type="button" class="icon-button" hidden id="interrupt" aria-label="Interrupt reply"><svg><use href="#i-mic"/></svg></button>
     <button type="button" class="icon-button" hidden id="end" aria-label="End voice" title="End voice"><svg><use href="#i-close"/></svg></button>
     <span id="statusBadge"><svg aria-hidden="true"><use href="#i-thinking"/></svg></span><span role="status" id="status" class="sr-only">Connecting…</span>
-    <button type="submit" id="send" class="icon-button" aria-label="Send message"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path d="M12 17V7m-4 4 4-4 4 4" stroke="var(--solid)"/></svg></button>
+    <button type="submit" id="send" class="icon-button" aria-label="Send message"><svg viewBox="0 0 24 24"><use href="#i-send"/></svg></button>
   </div>
   </form>
 </footer>

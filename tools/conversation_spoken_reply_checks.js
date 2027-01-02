@@ -31,7 +31,7 @@ async (page) => {
       session=p.session;generation++;frames=0;r.playbackOnly=true;r.chat=chat;
     }
     if(p.action==='stop' && p.session===session){session=null;frames=0;}
-    if(p.action==='send') {
+    if(p.action==='queue') {
       if(!accepted.has(p.message)) {
         accepted.add(p.message);messages.push({speaker:'You',text:p.text,phoneID:p.message},{speaker:'Hey Boss',text:'A new answer.'});revision++;
         if(p.speakReply && p.session===session){frames=24000;generation++;}
@@ -54,27 +54,27 @@ async (page) => {
       }
     }
     await route.fulfill({json:r});
-    if(p.action==='send')await page.evaluate(()=>window.pushChange?.({state:true,audio:true}));
+    if(p.action==='queue')await page.evaluate(()=>window.pushChange?.({state:true,audio:true}));
   });
   await page.reload();await page.waitForFunction(()=>connected===true);
   const toggle=page.getByRole('button',{name:'Speak replies',exact:true});
   if(await toggle.getAttribute('aria-pressed')!=='false')throw Error('Speech must default off');
-  const submit=async text=>{await page.getByRole('textbox',{name:'Message',exact:true}).fill(text);await page.getByRole('button',{name:'Send message',exact:true}).click();};
+  const submit=async text=>{await page.getByRole('textbox',{name:'Message',exact:true}).fill(text);await page.locator('#send').click();};
   await submit('Silent typed send');await page.waitForFunction(()=>queued().length===0);
-  if(requests.some(p=>p.action==='start') || requests.find(p=>p.action==='send').speakReply)throw Error('Default send started speech');
+  if(requests.some(p=>p.action==='start') || requests.find(p=>p.action==='queue').speakReply)throw Error('Default send started speech');
   await toggle.click();await page.waitForFunction(()=>voice?.playbackOnly===true);
   if(frames)throw Error('Enabling speech replayed history');
   if(await page.locator('#mute').isVisible() || await page.locator('#interrupt').isVisible() || await page.locator('#end').isVisible())throw Error('Playback-only exposes microphone controls');
   await submit('Spoken typed send');await page.waitForFunction(()=>queued().length===0);
   await page.waitForFunction(()=>voice.played>0);
-  if(!requests.find(p=>p.action==='send' && p.text==='Spoken typed send').speakReply)throw Error('Typed send omitted speech opt-in');
+  if(!requests.find(p=>p.action==='queue' && p.text==='Spoken typed send').speakReply)throw Error('Typed send omitted speech opt-in');
   loseSend=true;
   await submit('Lost receipt');await page.waitForFunction(()=>queued().length===0,{},{timeout:20000});
-  if(requests.filter(p=>p.action==='send' && p.text==='Lost receipt').length<2 || messages.filter(m=>m.text==='Lost receipt').length!==1)throw Error('Lost receipt did not retry exactly once logically');
+  if(requests.filter(p=>p.action==='queue' && p.text==='Lost receipt').length<2 || messages.filter(m=>m.text==='Lost receipt').length!==1)throw Error('Lost receipt did not retry exactly once logically');
   await toggle.click();await page.waitForFunction(()=>voice===null && starting===null);
   if(await toggle.getAttribute('aria-pressed')!=='false' || frames)throw Error('Disabling did not stop speech');
   await submit('Another silent send');await page.waitForFunction(()=>queued().length===0);
-  if(requests.find(p=>p.action==='send' && p.text==='Another silent send').speakReply)throw Error('Disabled send spoke');
+  if(requests.find(p=>p.action==='queue' && p.text==='Another silent send').speakReply)throw Error('Disabled send spoke');
   await toggle.click();await page.waitForFunction(()=>voice?.playbackOnly);
   await page.reload();await page.waitForFunction(()=>connected===true && !stopping);
   if(await toggle.getAttribute('aria-pressed')!=='false' || await page.evaluate(()=>window.microphoneRequests)!==0)throw Error('Reload restored speech or opened microphone');

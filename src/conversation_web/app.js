@@ -11,6 +11,8 @@ async function transport() {
 let chat, voice, starting, snapshot, after, refreshCount = 0, rendered, before;
 let connected = null, sending = false, sendAgain=false;
 let stopping = null;
+let cancelling, deciding;
+const pendingReplies=new Map();
 let listing = false;
 let choosingModel = false;
 const chatCache=new Map();
@@ -101,9 +103,11 @@ function renderAttachments() {
   }
 }
 async function addFiles(files) {
-  if(addingFiles || !chat)return;
+  if(addingFiles){notice(Error('Wait for attachments to finish importing, then try again.'));return;}
+  if(!chat)return;
   const target=chat;addingFiles=true;connection();
   try {
+    await navigator.locks.request('conversation-files:'+target,async()=>{
     if(draftFiles(target).length+files.length>5)throw Error('Attach up to five files per message.');
     for(const data of files) {
       if(!data.size || data.size>5*1024*1024)throw Error(data.name+' must be between 1 byte and 5 MB.');
@@ -112,11 +116,17 @@ async function addFiles(files) {
       try {localStorage.setItem(filesKey(target),JSON.stringify([...draftFiles(target),file]));}
       catch(e){await fileStore('delete',file.id);throw e;}
     }
+    });
   }catch(e){notice(e);}finally{addingFiles=false;resumeRelease();if(chat===target)renderAttachments();connection();}
 }
+function queuedItem(id) {
+  const item=JSON.parse(localStorage.getItem(queuePrefix+id)), cancel=JSON.parse(localStorage.getItem(queuePrefix+id+':cancel'));
+  if(cancel)cancel.attempted ||= item?.attempted || (!!cancel.chat && !item);
+  return cancel || item;
+}
 function queued() {
-  return Object.keys(localStorage).filter(key=>key.startsWith(queuePrefix))
-    .map(key=>JSON.parse(localStorage.getItem(key))).sort((a,b)=>a.created-b.created || a.id.localeCompare(b.id));
+  const ids=Object.keys(localStorage).filter(key=>key.startsWith(queuePrefix)).map(key=>key.slice(queuePrefix.length).split(':')[0]);
+  return [...new Set(ids)].map(queuedItem).filter(Boolean).sort((a,b)=>a.created-b.created || a.id.localeCompare(b.id));
 }
 function audioHealth(v) {
   $('audioHealth').hidden=false;
@@ -129,8 +139,32 @@ let consumedSuggestion=null;
 function suggestedMessage() {
   const offered=snapshot?.suggestion;
   return connected && !starting && !voice && snapshot?.chat===chat && snapshot.canSend && !snapshot.approval &&
-    !$('draft').value.trim() && !draftFiles(chat).length && !addingFiles && !queued().some(item=>item.chat===chat) &&
+    !$('draft').value && !draftFiles(chat).length && !addingFiles && !pendingSelection && !cachedView && !snapshot.canCancel && !pendingReplies.has(chat) && !queued().some(item=>item.chat===chat) &&
     !snapshot.queue?.length && offered?.text && offered.id!==consumedSuggestion ? offered : null;
+}
+function responseStatus() {
+  const current=snapshot?.chat===chat && !pendingSelection && !cachedView;
+  const messages=current ? snapshot.messages || chatCache.get(chat)?.state.messages || [] : [];
+  const local=queued().filter(item=>item.chat===(chat || null) && !item.cancelled && !messages.some(message=>message.phoneID?.toLowerCase()===item.id) && !(current && snapshot.queue?.some(message=>message.id.toLowerCase()===item.id)));
+  const pending=pendingReplies.get(chat);
+  let label='';
+  if(!connected)label=local.length || pending ? 'Saved offline' : current && snapshot.canCancel ? 'Reconnecting' : '';
+  else if(!current)label=chat ? 'Refreshing conversation' : '';
+  else if(cancelling?.chat===chat && cancelling.turn===snapshot.turn)label='Stopping';
+  else if(snapshot.approval)label=deciding?.chat===chat ? 'Submitting decision' : 'Approval needed';
+  else if(snapshot.paused)label='Paused';
+  else if(snapshot.voice.phase==='decoding')label='Transcribing';
+  else if(snapshot.voice.phase==='speaking')label='Speaking';
+  else if(snapshot.canCancel)label=snapshot.tools?.some(tool=>tool.state==='Running') ? 'Working' : ['Hey Boss','Codex'].includes($('messages').querySelector('article:last-of-type')?.speaker) ? 'Responding' : 'Thinking';
+  else if(snapshot.queue?.length)label='Queued';
+  else if(local[0]?.error)label='Message not sent';
+  else if(pending || local.some(item=>!item.error))label=pending?.uploading ? 'Uploading' : 'Sending';
+  text($('responseStatus').firstElementChild,label);$('responseStatus').hidden=!label;
+  const outbox=$('outbox'), next=local.length && !snapshot?.canCancel ? outbox.nextSibling : outbox;
+  if(next!==$('responseStatus') && $('responseStatus').nextSibling!==next)outbox.parentNode.insertBefore($('responseStatus'),next);
+  $('responseStatus').toggleAttribute('data-busy',['Sending','Uploading','Thinking','Working','Stopping','Submitting decision'].includes(label));
+  if(label)$('empty').hidden=true;
+  if(!$('presentation').hidden)text($('presentationStatus'),label || (!$('liveReply').textContent && snapshot?.voice.phase==='idle' ? 'Start a conversation' : ''));
 }
 function connection() {
   modelSettings();
@@ -163,10 +197,24 @@ function connection() {
   for(const row of $('list').children) row.disabled=!connected && (!chatCache.has(row.dataset.chat) || !!voice || !!starting);
   const offered=suggestedMessage();
   $('draft').placeholder=offered?.text || '';
-  $('send').disabled = addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length && !offered); $('attach').disabled = !chat || addingFiles;
-  const sendLabel = !connected ? 'Save message for reconnection' : snapshot?.canCancel ? 'Queue message after this reply' : 'Send message';
-  $('send').ariaLabel='Send message'; $('send').setAttribute('aria-description',sendLabel); $('send').title=sendLabel;
-  if(offered) { $('send').ariaLabel='Send suggested message'; $('send').title='Send suggested message'; }
+  const current=snapshot?.chat===chat && !pendingSelection && !cachedView;
+  const payload=!!$('draft').value.trim() || !!draftFiles(chat).length || !!offered;
+  const active=current && !!snapshot.canCancel;
+  const stopReply=active && !payload && !addingFiles;
+  $('responseStop').hidden=!active || (!payload && !addingFiles);
+  $('responseStop').disabled=!connected || !!cancelling || !current;
+  $('send').disabled=addingFiles || !!pendingSelection || !!(snapshot && snapshot.chat!==chat) || (stopReply ? !connected || cancelling?.chat===chat : !payload);
+  $('send').dataset.action=stopReply?'stop':'send';
+  const sendLabel=stopReply ? 'Stop reply' : active && (payload || addingFiles) ? 'Queue message after this reply' : offered ? 'Send suggested message' : 'Send message';
+  $('send').ariaLabel=sendLabel;$('send').title=sendLabel;
+  $('send').setAttribute('aria-description',!connected && payload ? 'Save message for reconnection' : sendLabel);
+  $('send').querySelector('use').setAttribute('href',stopReply?'#i-stop':'#i-send');
+  $('attach').disabled=!chat || addingFiles;
+  for(const id of ['allow','decline'])$(id).disabled=!connected || !current || !!deciding;
+  $('resumeQueue').disabled=!connected || !current;
+  for(const id of ['mute','pause','interrupt'])$(id).disabled ||= !current;
+  if(!current){$('talk').disabled=true;$('speakReplies').disabled=true;$('model').disabled=true;}
+  responseStatus();
   const phase=$('talk').dataset.phase || 'idle', v=snapshot?.voice;
   const streaming=phase==='thinking' && snapshot?.canCancel && ['Hey Boss','Codex'].includes($('messages').querySelector('article:last-of-type')?.speaker);
   const muted=!!v?.listeningPaused || $('talk').hasAttribute('data-muted');
@@ -203,8 +251,9 @@ function connection() {
 }
 function outbox() {
   const list=$('outbox'), old=new Map(Array.from(list.children,el=>[el.key,el]));
-  const local=queued(), remote=(snapshot?.queue || []).map(item=>({...item,id:item.id.toLowerCase(),chat,remote:true}));
-  const items=[...remote,...local.filter(item=>!remote.some(saved=>saved.id===item.id))];
+  const local=queued(), remote=(snapshot?.chat===chat ? snapshot.queue || [] : []).map(item=>({...item,id:item.id.toLowerCase(),chat:snapshot.chat,remote:true}));
+  const messages=snapshot?.messages || chatCache.get(snapshot?.chat)?.state.messages || [];
+  const items=[...remote.map(item=>({...item,...local.find(saved=>saved.id===item.id)})),...local.filter(item=>!remote.some(saved=>saved.id===item.id) && (item.cancelled || item.chat!==snapshot?.chat || !messages.some(message=>message.phoneID?.toLowerCase()===item.id)))];
   for(const [index,item] of items.entries()) {
     let row=old.get(item.id); old.delete(item.id);
     if(!row) {
@@ -215,9 +264,9 @@ function outbox() {
     }
     if(list.children[index]!==row)list.insertBefore(row,list.children[index] || null);
     text(row.firstChild,[item.text,...(item.files || []).map(f=>f.name)].filter(Boolean).join('\n'));
-    text(row.children[1],!item.chat ? (connected && chat ? 'Queued · choose Send here to send in this chat' : 'Queued · waiting for connection') : item.remote ? (snapshot.queuePaused ? 'Queued · paused' : 'Queued · waiting for this turn to finish') : item.error || (item.chat!==chat ? 'Queued in another chat' : connected ? (snapshot?.canSend ? 'Queued · ready to send' : 'Queued · waiting for this turn to finish') : 'Queued · waiting for connection'));
+    text(row.children[1],item.error || (item.cancelled ? (connected ? 'Cancelling' : 'Cancellation saved · waiting for connection') : !item.chat ? (connected && chat ? 'Queued · choose Send here to send in this chat' : 'Queued · waiting for connection') : item.remote ? (snapshot.queuePaused ? 'Queued · paused' : 'Queued · waiting for this turn to finish') : (item.chat!==chat ? 'Queued in another chat' : connected ? (snapshot?.canSend ? 'Queued · ready to send' : 'Queued · waiting for this turn to finish') : 'Queued · waiting for connection')));
     const action=row.children[2];
-    action.hidden=item.remote || (!item.error && !!item.chat && item.chat===chat);
+    action.hidden=(item.remote && !item.error) || (!item.error && !!item.chat && item.chat===chat);
     action.disabled=!item.chat && (!connected || !chat);
     text(action,!item.chat ? 'Send here' : item.chat!==chat ? 'Open chat' : 'Retry');
     action.onclick=async()=>{try{
@@ -234,25 +283,37 @@ function outbox() {
         outbox(); await flushQueue();
       }
       else if(item.chat!==chat) { await switchConversation('open',{chat:item.chat}); }
-      else { text($('notice'),''); delete item.error; localStorage.setItem(queuePrefix+item.id,JSON.stringify(item)); outbox(); await flushQueue(); }
+      else { text($('notice'),''); delete item.error; localStorage.setItem(queuePrefix+item.id+(item.cancelled?':cancel':''),JSON.stringify(item)); outbox(); await flushQueue(); }
     }catch(e){notice(e);}};
-    const cancel=row.lastChild; text(cancel,'Cancel'); cancel.disabled=false;
+    const cancel=row.lastChild; text(cancel,'Cancel'); cancel.disabled=!!item.cancelled;
     cancel.setAttribute('aria-label','Cancel queued message');
     cancel.onclick=async()=>{cancel.disabled=true;try{
+      const saved=queuedItem(item.id) || {...item,attempted:!!item.chat};
+      saved.cancelled=true;delete saved.error;
+      // A sender in another tab must not overwrite cancellation with its receipt state.
+      localStorage.setItem(queuePrefix+item.id+':cancel',JSON.stringify(saved));
+      if(pendingReplies.get(item.chat)?.id===item.id)pendingReplies.delete(item.chat);
+      outbox();connection();
       await navigator.locks.request('conversation-send',async()=>{
-        // Wait for any in-flight send so cancelling cannot race its acknowledgement.
-        if(item.chat && (item.remote || !localStorage.getItem(queuePrefix+item.id))) {
-          await api('cancel_queued',{chat:item.chat,message:item.id});
-        } else {
-          if(item.chat && connected && snapshot?.serverQueue) await api('cancel_queued',{chat:item.chat,message:item.id});
-        }
-        localStorage.removeItem(queuePrefix+item.id);
-        for(const file of item.files || [])await fileStore('delete',file.id);
+        const current=queuedItem(item.id);
+        if(current)await cancelQueued(current);
       });
-      outbox(); if(connected)await refresh();
-    }catch(e){notice(e);}finally{cancel.disabled=false;}};
+      outbox();connection();if(connected)await refresh();
+    }catch(e){notice(e);}finally{void flushQueue();}};
   }
   for(const row of old.values())row.remove();
+}
+async function cancelQueued(item) {
+  if(item.attempted || item.remote) {
+    if(!connected)return;
+    const result=await api('cancel_queued',{chat:item.chat,message:item.id});
+    if(result.stale)throw Error('Could not confirm cancellation. Retry when this chat reconnects.');
+    if(result.cancelled===false)notice(Error('This message already started. Open its chat and stop the reply.'));
+  }
+  localStorage.removeItem(queuePrefix+item.id);
+  localStorage.removeItem(queuePrefix+item.id+':cancel');
+  if(pendingReplies.get(item.chat)?.id===item.id)pendingReplies.delete(item.chat);
+  for(const file of item.files || [])await fileStore('delete',file.id).catch(notice);
 }
 async function flushQueue() {
   if(!connected || !snapshot?.queuedSend || $('pair').open || !queued().length)return;
@@ -262,30 +323,57 @@ async function flushQueue() {
     await navigator.locks.request('conversation-send',async()=>{
       const waiting=new Set();
       let sent=false;
-      for(const item of queued()) {
+      for(const saved of queued()) {
+      const item=queuedItem(saved.id);
+      if(!item)continue;
+      if(item.cancelled){
+        if(item.error){waiting.add(item.chat);continue;}
+        try {await cancelQueued(item);}
+        catch(e){
+          const current=queuedItem(item.id);
+          if(connected && current){current.error=e.message;localStorage.setItem(queuePrefix+item.id+':cancel',JSON.stringify(current));}
+          waiting.add(item.chat);notice(e,!connected);
+        }
+        outbox();connection();if(!connected)break;continue;
+      }
       if(!item.chat)continue;
       if(waiting.has(item.chat))continue;
       waiting.add(item.chat);
       if(item.error) continue;
       try {
+        if(item.chat===chat && !pendingReplies.has(chat))pendingReplies.set(chat,{id:item.id});
         const state=await api('state',{chat:item.chat,controlsOnly:true});
         if(state.chat!==item.chat || !state.canSend || !state.queuedSend) continue;
+        if(queuedItem(item.id)?.cancelled){await cancelQueued(queuedItem(item.id));waiting.delete(item.chat);continue;}
         for(const file of item.files || []) {
+          if(pendingReplies.get(item.chat)?.id===item.id){pendingReplies.get(item.chat).uploading=true;connection();}
           const stored=await fileStore('get',file.id);
           if(!stored)throw Error('Attachment unavailable: '+file.name+'. Cancel this message and attach the file again.');
           const data=await fileURL(stored.data,file.type);
           await api('upload',{chat:item.chat,file,data:data.slice(data.indexOf(',')+1)});
         }
-        const result=await api('send',{chat:item.chat,text:item.text,message:item.id,files:(item.files || []).map(f=>f.id),speakReply:voice?.playbackOnly && item.speechSession===voice.id});
+        const current=queuedItem(item.id);
+        if(!current)continue;
+        if(current.cancelled){await cancelQueued(current);waiting.delete(item.chat);continue;}
+        item.attempted=true;localStorage.setItem(queuePrefix+item.id,JSON.stringify(item));
+        if(pendingReplies.get(item.chat)?.id===item.id){pendingReplies.get(item.chat).uploading=false;connection();}
+        const result=await api('queue',{chat:item.chat,text:item.text,message:item.id,files:(item.files || []).map(f=>f.id),speakReply:voice?.playbackOnly && item.speechSession===voice.id});
         if(result.accepted?.toLowerCase()!==item.id) continue;
         sent=true;waiting.delete(item.chat);
-        localStorage.removeItem(queuePrefix+item.id);
-        for(const file of item.files || [])await fileStore('delete',file.id);
+        const latest=queuedItem(item.id);
+        if(latest?.cancelled)await cancelQueued(latest);
+        else {
+          if(pendingReplies.get(item.chat)?.id===item.id)pendingReplies.get(item.chat).afterRefresh=refreshCount+1;
+          localStorage.removeItem(queuePrefix+item.id);
+          for(const file of item.files || [])await fileStore('delete',file.id).catch(notice);
+        }
       } catch(e) {
-        if(connected && !$('pair').open) { item.error=e.message; localStorage.setItem(queuePrefix+item.id,JSON.stringify(item)); }
+        const current=queuedItem(item.id);
+        if(connected && !$('pair').open && current) { current.error=e.message; localStorage.setItem(queuePrefix+item.id+(current.cancelled?':cancel':''),JSON.stringify(current));if(pendingReplies.get(item.chat)?.id===item.id)pendingReplies.delete(item.chat); }
         notice(e,!connected);
       }
       outbox();
+      connection();
       if(!connected)break;
       }
       if(connected && sent)await refresh().catch(e=>notice(e,true));
@@ -356,6 +444,7 @@ function requirePair() {
   if(tunnelOnly)void prepareBrowserPair();
 }
 async function api(action, fields = {}) {
+  const target=chat, session=voice?.id;
   if(action==='state')fields={...fields,compactTools:true};
   const unavailable = message => {
     disconnected();
@@ -367,7 +456,7 @@ async function api(action, fields = {}) {
   };
   let res;
   try { res = await (await transport()).request('/api', {method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({action, chat, session:voice?.id, ...fields, orientation:phoneOrientation()}), signal:AbortSignal.timeout(action==='upload'?30000:6500)}); }
+    body:JSON.stringify({action, chat:target, session, ...fields, orientation:phoneOrientation()}), signal:AbortSignal.timeout(action==='upload'?30000:6500)}); }
   catch { throw unavailable('The Mac is unavailable. Check the connection and try again.'); }
   if (res.status === 403) {
     requirePair();
@@ -457,6 +546,8 @@ async function refresh() {
     const {messages,tools,visuals,heading,hint,placeholder,history,stableEnd}=known;
     Object.assign(s,{messages,tools,visuals,heading,hint,placeholder,history,stableEnd});
   }
+  const pending=pendingReplies.get(s.chat);
+  if(pending && (pending.afterRefresh<=sequence || s.messages?.some(message=>message.phoneID?.toLowerCase()===pending.id) || s.queue?.some(message=>message.id.toLowerCase()===pending.id)))pendingReplies.delete(s.chat);
   return renderState(s);
 }
 function renderVoice(s,previous) {
@@ -481,7 +572,6 @@ function renderVoice(s,previous) {
   button('pause', mine && (s.canPause ?? v.phase === 'speaking'), s.paused ? 'Resume reply' : 'Pause reply',s.paused ? 'play' : 'pause');
   button('interrupt', listening && v.interrupt, 'Speak now','mic');
   button('end', (!!voice && !voice.playbackOnly) || (!!starting && !starting.playbackOnly), starting ? 'Cancel voice start' : 'End voice');
-  button('cancel', !!s.canCancel);
   button('resumeQueue', !!s.queuePaused && !!s.queue?.length);
   if (previous?.passage !== s.passage || previous?.spoken !== s.spoken) {
     $('caption').replaceChildren();
@@ -770,6 +860,7 @@ async function switchConversation(action, fields={}) {
   const offline=cached && !connected;
   const selection=++chatSelection;
   pendingSelection=selection;refreshCount++;
+  connection();
   const previous=chatCache.get(chat);
   if(previous)previous.scroll=$('timeline').scrollTop;
   if(v) {
@@ -794,6 +885,7 @@ async function switchConversation(action, fields={}) {
     if(selection!==chatSelection)return;
     if(result.chat && result.chat!==chat) {
       chat=result.chat; $('draft').value=localStorage.getItem(draftKey(chat)) || '';
+      renderAttachments();outbox();connection();
       if(v)resetVoiceChat(v);
     }
     if(!cached){before=null;rendered=null;}
@@ -874,14 +966,15 @@ function wakeVoice() {
   if(!v.timer)void pump(v);
 }
 function captureActive(v) {
+  if(v.playbackOnly)return;
   v.lastCapture=performance.now();
   clearTimeout(v.stall);
   v.stall=setTimeout(()=>{
     if(v.closed || v.muted || v.full || v.ctx.state!=='running')return;
     connection();
-    v.stall=setTimeout(()=>{
-      if(v.closed || v.muted || v.full || v.disconnected || v.ctx.state!=='running' ||
-          v.blocks.length || v.input.length || v.packet || voice!==v)return;
+    v.stall=setTimeout(function check(){
+      if(v.closed || v.muted || v.full || v.ctx.state!=='running' || voice!==v)return;
+      if(v.disconnected || v.blocks.length || v.input.length || v.packet){v.stall=setTimeout(check,2100);return;}
       void stop(v).catch(()=>{});
       notice(Error('No microphone audio. Tap Start voice to reconnect.'));
     },6000);
@@ -1051,6 +1144,7 @@ async function start(playbackOnly=false) {
       if(ctx.state!=='running') {v.interrupted=true;disconnect(v);connection();}
       else {if(!v.playbackOnly)captureActive(v);pump(v);}
     };
+    ctx.onstatechange();
     document.body.classList.add('voice-active');button('pocket',true);holdScreen(v);
     await refresh().catch(e=>notice(e,true));
   } catch(e) {
@@ -1062,7 +1156,7 @@ async function start(playbackOnly=false) {
 }
 const act = (id, fn) => { const el=$(id); el.onclick=async()=>{
   el.disabled=true; $('notice').textContent='';
-  try { await fn(); } catch(e) { notice(e); } finally { el.disabled=false; }
+  try { await fn(); } catch(e) { notice(e); } finally { el.disabled=false;connection(); }
 }; };
 async function holdScreen(v) {
   if(v.closed || document.hidden || v.waking || (v.wake && !v.wake.released))return;
@@ -1137,7 +1231,7 @@ function minimizeConversation() {
 $('maximize').onclick=()=>{$('presentation').hidden?maximizeConversation():minimizeConversation();};
 document.addEventListener('fullscreenchange',()=>{if(presentationFullscreen && !document.fullscreenElement)minimizeConversation();});
 addEventListener('keydown',e=>{
-  if(e.key==='Escape' && !$('presentation').hidden && !document.querySelector('dialog:modal')){e.preventDefault();minimizeConversation();}
+  if(e.key==='Escape' && !e.isComposing && e.keyCode!==229 && !$('presentation').hidden && !document.querySelector('dialog:modal')){e.preventDefault();minimizeConversation();}
 });
 function displayPresentationImage(source) {
   presentationView.show(presentationMedia.visual,{src:source.src});
@@ -1316,8 +1410,24 @@ $('talk').onclick = () => {
   const action = !voice.disconnected && snapshot.voice.phase==='recording' ? api('finish') : stop(voice);
   action.then(refresh).catch(notice);
 };
-act('cancel',async()=>{await api('cancel',{message:snapshot.turn});await refresh();});
-act('resumeQueue',async()=>{await api('resume_queue');await refresh();});
+$('send').onclick=$('responseStop').onclick=async e=>{
+  if(e.currentTarget===$('send') && $('send').dataset.action!=='stop')return;
+  e.preventDefault();
+  const state=snapshot;
+  if(!connected || pendingSelection || cachedView || state?.chat!==chat || !state.canCancel || cancelling)return;
+  const request=cancelling={chat:state.chat,turn:state.turn};connection();
+  try {
+    const result=await api('cancel',{chat:request.chat,message:request.turn});
+    if(result.stale)throw Error('This reply has changed. Check its current state before stopping it.');
+    await refresh();
+  }catch(e){notice(e);}finally{if(cancelling===request)cancelling=null;connection();}
+};
+act('resumeQueue',async()=>{
+  if(pendingSelection || cachedView || snapshot?.chat!==chat)return;
+  const result=await api('resume_queue',{chat:snapshot.chat});
+  if(result.stale)throw Error('The queue changed. Refresh this chat and try again.');
+  await refresh();
+});
 act('end',async()=>{if (voice || starting) await stop(voice || starting); await refresh();});
 act('mute',async()=>{
   const v=voice, selected=chat;
@@ -1342,10 +1452,18 @@ act('mute',async()=>{
   }
   await refresh();
 });
-for (const id of ['pause','interrupt']) act(id,async()=>{await api(id); await refresh();});
+for (const id of ['pause','interrupt']) act(id,async()=>{if(pendingSelection || cachedView || snapshot?.chat!==chat)return;await api(id,{chat:snapshot.chat}); await refresh();});
 act('earlier',async()=>{before=snapshot.start;rendered=null;await refresh();});
 act('latest',async()=>{before=null;rendered=null;await refresh();});
-for (const action of ['allow','decline']) act(action,async()=>{await api(action,{text:snapshot.approval.id});await refresh();});
+for (const action of ['allow','decline']) $(action).onclick=async()=>{
+  if(deciding || !connected || pendingSelection || cachedView || snapshot?.chat!==chat || !snapshot.approval)return;
+  const request=deciding={chat:snapshot.chat,id:snapshot.approval.id};connection();
+  try {
+    const result=await api(action,{chat:request.chat,text:request.id});
+    if(result.stale)throw Error('This approval has changed. Review the current request.');
+    await refresh();
+  }catch(e){notice(e);}finally{if(deciding===request)deciding=null;connection();}
+};
 for(const id of ['fresh','newChat']) act(id,async()=>{ await switchConversation('new'); if(!wide.matches)$('chats').close(); });
 $('draft').onkeydown = e => {
   if (e.key==='Enter' && !e.shiftKey && !e.isComposing && e.keyCode!==229) {
@@ -1363,11 +1481,12 @@ $('composer').ondragover=e=>{if(e.dataTransfer.types.includes('Files'))e.prevent
 $('composer').ondrop=e=>{if(e.dataTransfer.files.length){e.preventDefault();void addFiles([...e.dataTransfer.files]);}};
 $('draft').oninput=()=>{connection();try{saveDraft();}catch{notice(Error('Could not save on this device. Keep this page open or copy your message.'));}};
 $('composer').onsubmit = async e => {
-  e.preventDefault(); const offered=suggestedMessage(), text=$('draft').value.trim() || offered?.text || ''; if(addingFiles) return;
+  e.preventDefault(); const offered=suggestedMessage(), text=$('draft').value.trim() || offered?.text || ''; if(addingFiles || pendingSelection || (snapshot && snapshot.chat!==chat)) return;
   try {
     const files=draftFiles(chat);if(!text && !files.length)return;
     const item={id:crypto.randomUUID(),chat:chat || null,text,files,speechSession:voice?.playbackOnly?voice.id:undefined,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
     localStorage.setItem(queuePrefix+item.id,JSON.stringify(item));
+    pendingReplies.set(chat,{id:item.id});
     if(snapshot?.chat===chat)consumedSuggestion=snapshot.suggestion?.id || null;
     localStorage.removeItem(filesKey(chat));renderAttachments();
     $('draft').value=''; saveDraft(); $('notice').textContent=''; outbox();connection();
@@ -1461,7 +1580,14 @@ addEventListener('online',async()=>{
   void checkRelease(true);
 });
 $('retryConnection').onclick=()=>dispatchEvent(new Event('online'));
-addEventListener('storage',e=>{if(e.key===filesKey(chat))renderAttachments();outbox();void flushQueue();});
+addEventListener('storage',e=>{
+  if(e.key===filesKey(chat))renderAttachments();
+  if(e.key?.startsWith(queuePrefix) && !e.newValue && e.oldValue){
+    const item=JSON.parse(e.oldValue);
+    if(item.cancelled && pendingReplies.get(item.chat)?.id===item.id)pendingReplies.delete(item.chat);
+  }
+  outbox();connection();void flushQueue();
+});
 try {
   stopping=sessionStorage.getItem('conversation-voice');
   chat=sessionStorage.getItem('conversation-chat') || localStorage.getItem('conversation-chat');

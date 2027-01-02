@@ -58,7 +58,7 @@ try{
       }
       if(request.action==='list')result.chats=[{id:chat,title:'Private hosted agent'}];
       if(request.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start:0,end:messages.length,revision:messages.length+1,messages,tools:[],visuals:[],heading:'Private hosted agent'});
-      if(request.action==='send'){
+      if(request.action==='queue'){
         if(!accepted.has(request.message)){accepted.set(request.message,request.text);messages.push({speaker:'You',text:request.text});watch.notify({state:true});}
         result.accepted=request.message;
         if(local && loseLocalReply){loseLocalReply=false;lanOffline=true;watch.disconnect(true);req.socket.destroy();return;}

@@ -76,7 +76,7 @@ try {
         if(loseVoiceReply){loseVoiceReply=false;req.socket.destroy();return;}
       }
       if(p.action==='list')result.chats=[{id:chat,title:'Private agent'}];
-      if(p.action==='send'){
+      if(p.action==='queue'){
         attempts++;
         if(!accepted.has(p.message)){accepted.set(p.message,p.text);messages.push({speaker:'You',text:p.text});watch.notify({state:true});}
         result.accepted=p.message;
