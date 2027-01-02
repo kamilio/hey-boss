@@ -249,7 +249,7 @@ function connection() {
       text($('status'),(capturing ? phase==='recording' ? 'Recording' : 'Listening' : 'Microphone inactive')+' · '+replyLabel);
     }
   }
-  $('talk').title=$('talk').ariaLabel;
+  $('talk').title=$('status').textContent ? $('status').textContent+' · '+$('talk').ariaLabel : $('talk').ariaLabel;
   text($('pocketStatus'),voice?.disconnected ? capture : voice && !voice.wake ? 'Screen wake lock unavailable · check Low Power Mode' : snapshot?.voice.message || 'Voice stays on');
 }
 function outbox() {
