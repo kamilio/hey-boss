@@ -24,6 +24,11 @@ final class PersistenceTests: XCTestCase {
         store.draft = ""
         store.snapshot?.voice.phase = "thinking"
         XCTAssertNil(store.suggestedMessage, "Locked generation is not idle even when canCancel is absent.")
+        store.snapshot?.voice.phase = "speaking"
+        XCTAssertEqual(store.responseStatus, "Speaking", "Speech on the Mac must not look like model thinking.")
+        XCTAssertFalse(store.replyActive, "Status must not override a locked cancellation capability.")
+        store.snapshot?.paused = true
+        XCTAssertEqual(store.responseStatus, "Reply paused")
         store.snapshot?.voice.phase = "idle"
         store.snapshot?.paused = true
         XCTAssertNil(store.suggestedMessage)
