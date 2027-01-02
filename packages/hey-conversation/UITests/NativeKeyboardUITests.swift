@@ -1,6 +1,24 @@
 import XCTest
 
 extension ConversationUITests {
+    @MainActor func testLargestTextComposerWithKeyboard() throws {
+        continueAfterFailure = false
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        defer { app.terminate(); app.launchArguments = [] }
+        _ = try pairFixture()
+        messageField.tap(); messageField.typeText("Keep this thought.")
+        let send = app.buttons["Send message"]
+        XCTAssertTrue(send.isHittable)
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        XCTAssertLessThanOrEqual(send.frame.maxY, app.keyboards.firstMatch.frame.minY + 1)
+        XCTAssertGreaterThanOrEqual(messageField.frame.minY, app.frame.minY)
+        XCTAssertLessThanOrEqual(messageField.frame.maxY, send.frame.maxY)
+        shot("native-keyboard-largest-text-composer")
+        messageField.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(messageField.value as? String, "Keep this thought.")
+    }
+
     @MainActor func testCommandReturnSendsOnceAndReturnKeepsNewline() throws {
         continueAfterFailure = false
         _ = try pairFixture()
