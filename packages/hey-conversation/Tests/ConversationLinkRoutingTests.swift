@@ -157,4 +157,43 @@ final class ConversationLinkRoutingTests: XCTestCase {
             throw error
         }
     }
+
+    @MainActor func testSiriArrivingDuringLookupCannotBeRedirectedIntoLinkedChat() async throws {
+        let store = try await store()
+        defer { store.foreground(false); store.transport?.close() }
+        let first = try XCTUnwrap(store.saved.chat)
+        let link = try XCTUnwrap(ConversationLink(connection: store.transport!.connection, chat: first))
+        await store.select(nil)
+        let original = store.saved.chat
+        store.draft = "Keep this draft."
+        _ = try await fixture(["deferIdleState": true])
+        let opening = Task { await store.open(link) }
+        var siriID: UUID?
+        defer {
+            opening.cancel()
+            if let siriID { _ = SiriRequests.shared.consume(id: siriID) }
+        }
+        do {
+            var status = try await fixture()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while status["pendingIdleStates"] as? Int != 1, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertEqual(status["pendingIdleStates"] as? Int, 1)
+            SiriRequests.shared.enqueue(.ask("Do not redirect this request."))
+            siriID = SiriRequests.shared.pending.last?.id
+            _ = try await fixture(["releaseIdleState": true])
+            let opened = await opening.value
+            XCTAssertFalse(opened)
+            XCTAssertEqual(store.saved.chat, original)
+            XCTAssertEqual(store.draft, "Keep this draft.")
+            XCTAssertTrue(SiriRequests.shared.pending.contains { $0.id == siriID })
+            status = try await fixture()
+            XCTAssertEqual(status["sendAttempts"] as? Int, 0)
+            XCTAssertTrue(status["session"] is NSNull)
+        } catch {
+            _ = try? await fixture(["releaseIdleState": true])
+            throw error
+        }
+    }
 }
