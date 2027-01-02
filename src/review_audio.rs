@@ -19,11 +19,11 @@ mod tests {
                 turn.push_audio(&[2000; 320], true, false),
                 Some(Edge::Start)
             );
-            for _ in 0..174 {
+            for _ in 0..184 {
                 assert_eq!(turn.push_audio(&[8; 320], true, true), None);
             }
             assert_eq!(turn.push_audio(&[500; 320], true, true), None);
-            for _ in 0..174 {
+            for _ in 0..184 {
                 assert_eq!(turn.push_audio(&[8; 320], true, true), None);
             }
             assert_eq!(turn.push_audio(&[8; 320], true, true), Some(Edge::End));
@@ -184,7 +184,8 @@ impl Turn {
             } else {
                 0
             };
-            if self.low_energy >= 175 {
+            // Allow for the VAD hangover after a 3.5 s thinking pause.
+            if self.low_energy >= 185 {
                 *self = Self::new(true);
                 return Some(Edge::End);
             }
