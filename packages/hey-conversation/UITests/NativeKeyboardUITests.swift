@@ -1,22 +1,26 @@
 import XCTest
 
 extension ConversationUITests {
+    private var nativeKeyboardMessageField: XCUIElement {
+        app.descendants(matching: .any).matching(identifier: "message").firstMatch
+    }
+
     @MainActor func testLargestTextComposerWithKeyboard() throws {
         continueAfterFailure = false
         app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         defer { app.terminate(); app.launchArguments = [] }
         _ = try pairFixture()
-        messageField.tap(); messageField.typeText("Keep this thought.")
+        nativeKeyboardMessageField.tap(); nativeKeyboardMessageField.typeText("Keep this thought.")
         let send = app.buttons["Send message"]
         XCTAssertTrue(send.isHittable)
         XCTAssertTrue(app.keyboards.firstMatch.exists)
         XCTAssertLessThanOrEqual(send.frame.maxY, app.keyboards.firstMatch.frame.minY + 1)
-        XCTAssertGreaterThanOrEqual(messageField.frame.minY, app.frame.minY)
-        XCTAssertLessThanOrEqual(messageField.frame.maxY, send.frame.maxY)
+        XCTAssertGreaterThanOrEqual(nativeKeyboardMessageField.frame.minY, app.frame.minY)
+        XCTAssertLessThanOrEqual(nativeKeyboardMessageField.frame.maxY, send.frame.maxY)
         shot("native-keyboard-largest-text-composer")
-        messageField.typeKey(.escape, modifierFlags: [])
+        nativeKeyboardMessageField.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
-        XCTAssertEqual(messageField.value as? String, "Keep this thought.")
+        XCTAssertEqual(nativeKeyboardMessageField.value as? String, "Keep this thought.")
     }
 
     @MainActor func testCommandReturnSendsOnceAndReturnKeepsNewline() throws {
@@ -24,16 +28,16 @@ extension ConversationUITests {
         _ = try pairFixture()
         defer { app.terminate() }
         let message = "First keyboard line\nSecond keyboard line"
-        messageField.tap()
-        messageField.typeText("First keyboard line")
-        messageField.typeKey(.return, modifierFlags: [])
-        messageField.typeText("Second keyboard line")
-        XCTAssertEqual(messageField.value as? String, message)
+        nativeKeyboardMessageField.tap()
+        nativeKeyboardMessageField.typeText("First keyboard line")
+        nativeKeyboardMessageField.typeKey(.return, modifierFlags: [])
+        nativeKeyboardMessageField.typeText("Second keyboard line")
+        XCTAssertEqual(nativeKeyboardMessageField.value as? String, message)
         XCTAssertFalse(app.staticTexts[message].exists)
-        messageField.typeKey(.return, modifierFlags: .command)
+        nativeKeyboardMessageField.typeKey(.return, modifierFlags: .command)
         XCTAssertTrue(app.staticTexts[message].waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["Send message"].isEnabled)
-        messageField.typeKey(.return, modifierFlags: .command)
+        nativeKeyboardMessageField.typeKey(.return, modifierFlags: .command)
         XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
     }
 
@@ -42,10 +46,10 @@ extension ConversationUITests {
         _ = try pairFixture()
         defer { app.terminate() }
         let draft = "Keep this while closing controls."
-        messageField.tap(); messageField.typeText(draft)
-        messageField.typeKey(.escape, modifierFlags: [])
+        nativeKeyboardMessageField.tap(); nativeKeyboardMessageField.typeText(draft)
+        nativeKeyboardMessageField.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
-        XCTAssertEqual(messageField.value as? String, draft)
+        XCTAssertEqual(nativeKeyboardMessageField.value as? String, draft)
 
         app.buttons["Chats"].tap()
         XCTAssertTrue(app.buttons["Plan for today"].waitForExistence(timeout: 5))
@@ -67,7 +71,7 @@ extension ConversationUITests {
         app.typeKey(.escape, modifierFlags: [])
         let minimized = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Maximize conversation"), object: app.buttons["maximizeConversation"])
         XCTAssertEqual(XCTWaiter.wait(for: [minimized], timeout: 5), .completed)
-        XCTAssertEqual(messageField.value as? String, draft)
+        XCTAssertEqual(nativeKeyboardMessageField.value as? String, draft)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
     }
 
@@ -81,7 +85,7 @@ extension ConversationUITests {
             throw XCTSkip("Run this check with microphone access revoked.")
         }
         let draft = "Microphone settings must preserve this draft."
-        messageField.tap(); messageField.typeText(draft)
+        nativeKeyboardMessageField.tap(); nativeKeyboardMessageField.typeText(draft)
         app.buttons["startVoice"].tap()
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
         XCTAssertTrue(settings.isHittable)
@@ -89,8 +93,8 @@ extension ConversationUITests {
         let preferences = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
         XCTAssertTrue(preferences.wait(for: .runningForeground, timeout: 5))
         app.activate()
-        XCTAssertTrue(messageField.waitForExistence(timeout: 5))
-        XCTAssertEqual(messageField.value as? String, draft)
+        XCTAssertTrue(nativeKeyboardMessageField.waitForExistence(timeout: 5))
+        XCTAssertEqual(nativeKeyboardMessageField.value as? String, draft)
         XCTAssertTrue(app.buttons["startVoice"].isEnabled)
     }
 }
