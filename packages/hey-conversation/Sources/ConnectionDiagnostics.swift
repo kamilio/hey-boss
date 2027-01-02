@@ -117,6 +117,9 @@ final class ConnectionDiagnostics {
 
     func record(_ stage: Stage, error: Error? = nil, status: Int? = nil) {
         if let error, Self.isCancellation(error) { return }
+        // A return to LAN must flush cellular failures even if this path event
+        // is throttled. Never depend on the failing tunnel to report its failure.
+        if stage == .network_changed { sendPending() }
         let now = ProcessInfo.processInfo.systemUptime
         // State polling and audio exchange must not turn into request/packet logging.
         if let previous = last[stage], now - previous < 30 { return }
@@ -128,16 +131,24 @@ final class ConnectionDiagnostics {
         logger.info("\(String(decoding: data, as: UTF8.self), privacy: .public)")
         guard request != nil, pending.count < 16 else { return }
         pending.append(data)
+        sendPending()
+    }
+
+    private func sendPending() {
+        guard request != nil, !pending.isEmpty else { return }
         guard sending == nil else { return }
         sending = Task {
             while !pending.isEmpty {
                 var request = self.request!
-                request.httpBody = pending.removeFirst()
+                request.httpBody = pending.first
+                var delivered = false
                 for attempt in 0..<2 {
                     if let (_, response) = try? await session.data(for: request),
-                       let response = response as? HTTPURLResponse, (200...299).contains(response.statusCode) { break }
+                       let response = response as? HTTPURLResponse, (200...299).contains(response.statusCode) { delivered = true; break }
                     if attempt == 0 { try? await Task.sleep(for: .seconds(1)) }
                 }
+                guard delivered else { break }
+                pending.removeFirst()
             }
             sending = nil
         }

@@ -5,6 +5,25 @@ import Network
 
 @MainActor
 final class ConnectionDiagnosticsTests: XCTestCase {
+    func testCellularFailureRemainsQueuedAfterFailedLANUploads() async throws {
+        let diagnostics = ConnectionDiagnostics(connection())
+        func queued() throws -> [Data] {
+            try XCTUnwrap(Mirror(reflecting: diagnostics).children.first { $0.label == "pending" }?.value as? [Data])
+        }
+        diagnostics.route = .cellular
+        diagnostics.record(.request_failed, error: NWError.posix(.ENETDOWN))
+        let original = try XCTUnwrap(queued().first)
+        // No mac.local collector exists in the isolated fixture. Exhaust both
+        // bounded upload attempts; the failure must remain available at home.
+        let sending = try XCTUnwrap(Mirror(reflecting: diagnostics).children.first { $0.label == "sending" }?.value as? Task<Void, Never>)
+        await sending.value
+        XCTAssertEqual(try queued(), [original])
+        let event = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        XCTAssertEqual(event["route"] as? String, "cellular")
+        XCTAssertEqual(event["error_domain"] as? String, NSPOSIXErrorDomain)
+        XCTAssertEqual(event["error_code"] as? Int, Int(POSIXErrorCode.ENETDOWN.rawValue))
+    }
+
     private func connection(host: String = "mac.local") -> Connection {
         Connection(origin: URL(string: "https://\(host):8443")!,
                    privateKey: Curve25519.KeyAgreement.PrivateKey().rawRepresentation.base64EncodedString(),
