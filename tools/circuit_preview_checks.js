@@ -112,6 +112,10 @@ const server=http.createServer((req,res)=>{
         window.sketchPreview=HeyBossCircuits.mount(host,source,{fontFamily:'Gallery Ink, Chalkboard SE, cursive'});
       },source);
       await page.waitForFunction(()=>[...document.fonts].some(f=>f.family.includes('Gallery Ink')&&f.status==='loaded'),null,{timeout:5000});
+      await page.evaluate(source=>{
+        window.sketchPreview=HeyBossCircuits.mount(document.querySelector('#sketch-circuit'),source,{fontFamily:'Gallery Ink, cursive'});
+      },source);
+      assert.equal(await page.evaluate(()=>[...document.fonts].filter(f=>f.family.includes('Gallery Ink')).length),1,'Circuit remounts reuse Gallery Ink');
       assert.equal(await sketch.evaluate(el=>el.outerHTML.includes('data:font')),false,'No embedded font on live frames');
       assert.match(await page.evaluate(()=>getComputedStyle(document.querySelector('#sketch-circuit').shadowRoot.querySelector('svg[role=img] text')).fontFamily),/Gallery Ink/);
       await page.evaluate(()=>{sketchPreview.dispose();document.querySelector('#sketch-circuit').remove();});

@@ -36,7 +36,13 @@ function slideSources(markdown) {
 let galleryInkLoading;
 function loadGalleryInk() {
   // Keep native WKWebView and browser slides offline; decode only for selected decks.
-  return galleryInkLoading??=import('../../assets/fonts/GalleryInk-Regular.woff2').then(({default:font})=>new FontFace('Gallery Ink',font.buffer).load()).then(font=>document.fonts.add(font)).catch(error=>{galleryInkLoading=null;throw error;});
+  return galleryInkLoading??=import('../../assets/fonts/GalleryInk-Regular.woff2').then(async({default:font})=>{
+    const loaded=[...document.fonts].find(face=>(face.family==='Gallery Ink'||face.family==='"Gallery Ink"') && face.status!=='error');
+    if(loaded)return loaded.loaded;
+    const face=new FontFace('Gallery Ink',font.buffer);
+    document.fonts.add(face);
+    try {await face.load();} catch(error){document.fonts.delete(face);throw error;}
+  }).catch(error=>{galleryInkLoading=null;throw error;});
 }
 
 let circuitsLoading;
