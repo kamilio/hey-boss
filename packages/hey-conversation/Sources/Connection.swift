@@ -280,6 +280,7 @@ final class Transport {
     private var checked = Date.distantPast
     private var probing: Task<Bool, Never>?
     private var remoteRequests = 0
+    private var requests = 0
     private var closed = false
     private var updating: Task<Void, Never>?
     private var updated = Date.distantPast
@@ -305,6 +306,15 @@ final class Transport {
         guard !closed else { return }
         diagnostics.record(.close)
         closed = true; pathMonitor.cancel(); probing?.cancel(); updating?.cancel(); tunnel?.close(); tunnel = nil; session.invalidateAndCancel()
+    }
+
+    func foreground() {
+        guard !closed, connection.remote != nil, requests == 0 else { return }
+        // Recheck LAN after suspension; an open WebSocket may also have gone stale.
+        networkRevision += 1
+        probing?.cancel(); probing = nil; checked = .distantPast
+        local = connection.localOrigin != nil
+        if connection.remote?.vpn == nil { tunnel?.close(); tunnel = nil }
     }
 
     func networkChanged(_ path: NWPath) {
@@ -385,17 +395,29 @@ final class Transport {
     }
     func api(_ fields: [String: Any]) async throws -> [String: Any] {
         guard !closed else { throw CancellationError() }
+        requests += 1
+        defer { requests -= 1 }
         var fields = fields
         if fields["action"] as? String == "state" { fields["format"] = "markdown" }
         let body = try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
         let response: (Int, Data)
-        while connection.remote != nil, connection.localOrigin != nil, Date().timeIntervalSince(checked) > 5 {
+        while connection.remote != nil, connection.localOrigin != nil,
+              checked == .distantPast || (!local && Date().timeIntervalSince(checked) > 5) {
             guard !closed else { throw CancellationError() }
             startLocalProbe()
             // Once remote, a LAN probe must never stall the audio stream.
             if !local { break }
-            _ = await probing?.value
-            try Task.checkCancellation()
+            // Establish both routes before sending this POST exactly once.
+            do {
+                if tunnel == nil { tunnel = try NativeTunnel(connection: connection, diagnostics: diagnostics) }
+                if try tunnel!.ready() { local = false; break }
+            } catch {
+                tunnel?.close(); tunnel = nil
+                _ = await probing?.value
+                try Task.checkCancellation()
+                continue
+            }
+            try await Task.sleep(for: .milliseconds(10))
         }
         guard !closed else { throw CancellationError() }
         if local || connection.remote == nil {

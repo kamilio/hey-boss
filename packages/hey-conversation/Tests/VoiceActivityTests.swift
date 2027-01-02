@@ -19,6 +19,12 @@ final class VoiceActivityTests: XCTestCase {
         XCTAssertEqual(VoiceActivityAttributes.ContentState(phase: "reconnecting", muted: true, paused: true).phase, .reconnecting)
     }
 
+    func testLegacyRecoveryActivityKeepsNeutralVoicePresentation() throws {
+        let state = try JSONDecoder().decode(VoiceActivityAttributes.ContentState.self, from: Data(#"{"phase":"reconnecting"}"#.utf8))
+        XCTAssertEqual(state.phase.title, "Voice active")
+        XCTAssertEqual(state.phase.symbol, "waveform")
+    }
+
     func testEndRequiresDeviceAuthentication() {
         XCTAssertEqual(EndVoiceActivityIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
         XCTAssertFalse(EndVoiceActivityIntent.isDiscoverable)

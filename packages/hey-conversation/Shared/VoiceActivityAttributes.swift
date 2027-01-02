@@ -18,7 +18,7 @@ struct VoiceActivityAttributes: ActivityAttributes {
                 case .speaking: "Speaking"
                 case .muted: "Microphone muted"
                 case .paused: "Listening paused"
-                case .reconnecting: "Reconnecting"
+                case .reconnecting: "Voice active"
                 case .active: "Voice active"
                 }
             }
@@ -27,7 +27,7 @@ struct VoiceActivityAttributes: ActivityAttributes {
                 switch self {
                 case .muted: "mic.slash.fill"
                 case .paused: "pause.fill"
-                case .reconnecting: "wifi.exclamationmark"
+                case .reconnecting: "waveform"
                 case .thinking, .starting: "ellipsis"
                 case .speaking: "speaker.wave.2.fill"
                 case .listening, .active: "waveform"

@@ -12,7 +12,7 @@ const root=resolve(import.meta.dirname,'..'), build=resolve(root,'.build/fixture
 const replays=process.env.CONVERSATION_REPLAY?JSON.parse(readFileSync(process.env.CONVERSATION_REPLAY,'utf8')):[];
 const origin='https://127.0.0.1:4788';
 let offline=false, remote=false, lost=false, delayedMute=false, revision=1, selected='11111111-1111-4111-8111-111111111111', session=null, muted=false, paused=false, played=0;
-let localDown=false, localHang=false, leaveAfterSend=false, sendAttempts=0, bridgeOpens=0;
+let localDown=false, localHang=false, healthHang=false, leaveAfterSend=false, sendAttempts=0, bridgeOpens=0;
 let bridgeDown=false;
 let upgradeVPN=false;
 let vpnDown=false, vpnClient;
@@ -104,6 +104,8 @@ async function handler(req,res) {
   if(req.url==='/replays' && req.socket.localPort===4787)return json(replays.map(({title,messages,visuals})=>({title,messages:messages.length,visuals})));
   if(req.url==='/control') {
     const input=bytes?JSON.parse(bytes):{};
+    if(input.reset)healthHang=false;
+    if('healthHang'in input)healthHang=input.healthHang;
     if(input.reset){holdReply=false;malformedAck=false;rejectedChat=null;staleCancel=false;sendRequests.length=0;}
     if('holdReply'in input)holdReply=input.holdReply;
     if('malformedAck'in input)malformedAck=input.malformedAck;
@@ -213,7 +215,7 @@ async function handler(req,res) {
     if(input.queuedAttachment){chats.get(selected).messages=[];chats.get(selected).queue=[{id:'88888888-8888-4888-8888-888888888888',text:'',files:[attachmentFile]}];revision++;}
     return json({sendRequests,activeTurn:chats.get(selected).activeTurn,playbackOnly,spokenSends,finishes,firstInput:inputPackets.values().next().value?.toString('base64'),startRequests,startOptions,maxInputPacket,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,outputSent,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,uploadRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
-  if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
+  if(req.url==='/health'){if(healthHang)return;return json({local:!remote,enrollment:true},offline?503:200);}
   if((req.url==='/test-profile' && req.socket.localPort===4787) || req.url==='/enroll') {
     if(req.url==='/enroll' && (!upgradeVPN || req.headers.origin!==origin || req.headers.authorization!=='Bearer fixture-token'))return json({},403);
     try {

@@ -224,10 +224,10 @@ final class ConversationUITests: XCTestCase {
 
         try control(["offline": true])
         let transient = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            self.app.staticTexts["Reconnecting"].exists || self.app.staticTexts["notice"].exists
+            self.app.staticTexts["Reconnecting"].exists || self.app.staticTexts["Reconnecting to your Mac…"].exists || self.app.staticTexts["notice"].exists
         }, object: nil)
         transient.isInverted = true
-        XCTAssertEqual(XCTWaiter.wait(for: [transient], timeout: 1), .completed)
+        XCTAssertEqual(XCTWaiter.wait(for: [transient], timeout: 4), .completed)
         try control(["offline": false])
         XCTAssertFalse(app.staticTexts["Reconnecting"].exists)
 

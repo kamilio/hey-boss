@@ -266,9 +266,6 @@ struct ConversationView: View {
             microphoneDenied = AVAudioApplication.shared.recordPermission == .denied
             if !text.isEmpty { announce(text) }
         }
-        .onChange(of: store.connectionInterrupted) { _, interrupted in
-            announce(interrupted ? "Reconnecting. Messages are saved on this iPhone." : "Connected")
-        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { microphoneDenied = AVAudioApplication.shared.recordPermission == .denied }
         }
@@ -965,18 +962,18 @@ private struct ConversationButtonStyle: ButtonStyle {
 private struct VoiceIndicator: View {
     var store: ConversationStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var capturing: Bool { store.captureRunning && !store.microphoneMuted }
+    private var capturing: Bool { store.captureRunning && !store.microphoneMuted && store.phase != "paused" }
     private var processing: Bool {
-        store.voiceOn && (store.snapshot?.voice.processing ?? ["decoding", "thinking"].contains(store.snapshot?.voice.phase ?? ""))
+        store.voiceOn && store.connected && !store.reconnecting && (store.snapshot?.voice.processing ?? ["decoding", "thinking"].contains(store.snapshot?.voice.phase ?? ""))
     }
     private var sent: Bool {
-        guard store.voiceOn, !store.reconnecting, !store.playbackRunning,
+        guard store.voiceOn, store.connected, !store.reconnecting, !store.playbackRunning,
               let turn = store.confirmedVoiceTurn, let snapshot = store.snapshot else { return false }
         return turn == snapshot.turn && ["thinking", "speaking"].contains(snapshot.voice.phase)
     }
     private var title: String {
         if store.playbackRunning { return "Speaking" }
-        if store.reconnecting { return "Reconnecting" }
+        if store.reconnecting || !store.connected { return capturing ? "Listening" : store.voiceTitle }
         if store.voiceOn, store.snapshot?.voice.phase == "decoding" { return "Transcribing…" }
         if sent { return "Sent · Waiting for reply" }
         if processing { return "Processing" }
@@ -990,9 +987,7 @@ private struct VoiceIndicator: View {
                 Group {
                     if sent {
                         Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(ConversationColors.active)
-                    } else if store.reconnecting {
-                        Image(systemName: "wifi.exclamationmark")
-                    } else if store.snapshot?.voice.phase == "decoding" {
+                    } else if store.connected, !store.reconnecting, store.snapshot?.voice.phase == "decoding" {
                         Image(systemName: "text.bubble")
                     } else if capturing, let microphone = store.microphone {
                         VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
@@ -1001,7 +996,7 @@ private struct VoiceIndicator: View {
                         Image(systemName: "mic.slash")
                     }
                 }.frame(width: 54, height: 24)
-                if processing || store.playbackRunning || store.snapshot?.voice.phase == "speaking" {
+                if processing || store.playbackRunning || (store.connected && !store.reconnecting && store.snapshot?.voice.phase == "speaking") {
                     Rectangle().fill(ConversationColors.line).frame(width: 1, height: 22)
                     Group {
                         if store.playbackRunning { Image(systemName: "speaker.wave.2") }

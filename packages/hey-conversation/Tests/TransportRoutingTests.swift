@@ -32,6 +32,42 @@ final class TransportRoutingTests: XCTestCase {
         XCTAssertEqual(status["bridgeOpens"] as? Int, 0)
     }
 
+    @MainActor func testForegroundReplacesIdleWebSocketWithoutInterruptingNativeVPN() async throws {
+        for udp in [false, true] {
+            _ = try await fixture(["reset": true, "localDown": true])
+            let transport = Transport(try Connection.profile(await fixtureProfile(udp: udp)))
+            defer { transport.close() }
+            _ = try await transport.api(["action": "state"])
+            let before = try await fixture()
+            transport.foreground()
+            let started = ContinuousClock.now
+            _ = try await transport.api(["action": "state"])
+            print("Foreground route recovery (UDP=\(udp)): \(started.duration(to: .now))")
+            let after = try await fixture()
+            XCTAssertEqual(after["bridgeOpens"] as? Int, (before["bridgeOpens"] as? Int ?? 0) + (udp ? 0 : 1))
+            XCTAssertEqual(transport.route, "Private tunnel")
+        }
+    }
+
+    @MainActor func testForegroundRacesStaleLANInsteadOfWaitingForItsRequestTimeout() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = Transport(try Connection.profile(await fixtureProfile()))
+        defer { transport.close() }
+        _ = try await transport.api(["action": "state"])
+        XCTAssertEqual(transport.route, "Wi-Fi")
+        _ = try await fixture(["localHang": true])
+        transport.foreground()
+        let started = ContinuousClock.now
+        _ = try await transport.api(["action": "new"])
+        let elapsed = started.duration(to: .now)
+        print("Foreground stale LAN recovery: \(elapsed)")
+        XCTAssertLessThan(elapsed, .milliseconds(800))
+        XCTAssertEqual(transport.route, "Private tunnel")
+        let status = try await fixture(["localHang": false])
+        let requests = try XCTUnwrap(status["actionRequests"] as? [[String: Any]])
+        XCTAssertEqual(requests.filter { $0["action"] as? String == "new" }.count, 1)
+    }
+
     @MainActor func testClosingDuringLocalProbeCannotCreateTaskOnInvalidatedSession() async throws {
         _ = try await fixture(["reset": true])
         let connection = try Connection.profile(await fixtureProfile())
@@ -120,7 +156,8 @@ final class TransportRoutingTests: XCTestCase {
             XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
             XCTAssertEqual(status["inputAccepted"] as? Int, packet.1)
             let opens = try XCTUnwrap(status["bridgeOpens"] as? Int)
-            // Duplicate NWPath callbacks must not interrupt either held POST.
+            transport.foreground()
+            // Foreground and duplicate NWPath callbacks must not interrupt either held POST.
             transport.networkChanged(path)
             transport.networkChanged(path)
             try await Task.sleep(for: .milliseconds(200))
@@ -177,9 +214,13 @@ final class TransportRoutingTests: XCTestCase {
         let transport = Transport(connection)
         defer { transport.close() }
         do {
-            // Start before yielding to the monitor's initial path callback. The held
-            // LAN probe must be resolved again before choosing a route for this POST.
+            // Start before yielding to the monitor's initial path callback. The
+            // tunnel must win without waiting for the held LAN health probe.
+            let started = Date()
             let response = try await transport.api(["action": "new"])
+            let elapsed = Date().timeIntervalSince(started)
+            print(String(format: "Initial route with held LAN health: %.3fs", elapsed))
+            XCTAssertLessThan(elapsed, 0.8, "A working tunnel must not wait for the 1.2-second LAN timeout.")
             XCTAssertNotNil(response["chat"] as? String)
             XCTAssertEqual(transport.route, "Private tunnel")
             let status = try await fixture(["localHang": false])
@@ -190,6 +231,43 @@ final class TransportRoutingTests: XCTestCase {
             _ = try? await fixture(["localHang": false])
             throw error
         }
+    }
+
+    @MainActor func testHealthyLANWinsWhenConcurrentTunnelFails() async throws {
+        _ = try await fixture(["reset": true])
+        var connection = try Connection.profile(await fixtureProfile())
+        connection.remote?.bridge_url = "wss://localhost:1/tunnel"
+        let transport = Transport(connection)
+        defer { transport.close() }
+        let response = try await transport.api(["action": "new"])
+        XCTAssertNotNil(response["chat"] as? String)
+        XCTAssertEqual(transport.route, "Wi-Fi")
+        let status = try await fixture()
+        let requests = try XCTUnwrap(status["actionRequests"] as? [[String: Any]])
+        XCTAssertEqual(requests.filter { $0["action"] as? String == "new" }.count, 1)
+    }
+
+    @MainActor func testWarmLANDoesNotWaitForPeriodicHealthProbe() async throws {
+        _ = try await fixture(["reset": true])
+        let connection = try Connection.profile(await fixtureProfile())
+        let transport = Transport(connection)
+        defer { transport.close() }
+        _ = try await transport.api(["action": "state"])
+        XCTAssertEqual(transport.route, "Wi-Fi")
+        try await Task.sleep(for: .milliseconds(5100))
+        _ = try await fixture(["healthHang": true])
+        do {
+            let started = Date()
+            _ = try await transport.api(["action": "state"])
+            let elapsed = Date().timeIntervalSince(started)
+            print(String(format: "Warm LAN with held health after 5 seconds: %.3fs", elapsed))
+            XCTAssertLessThan(elapsed, 0.1, "Confirmed LAN requests must not wait for another health probe.")
+            XCTAssertEqual(transport.route, "Wi-Fi")
+        } catch {
+            _ = try? await fixture(["healthHang": false])
+            throw error
+        }
+        _ = try await fixture(["healthHang": false])
     }
 
     @MainActor func testOlderLANReplyCannotReplaceActiveTunnelRoute() async throws {
@@ -242,6 +320,28 @@ final class TransportRoutingTests: XCTestCase {
             _ = try? await fixture(["releaseActions": true, "localHang": false])
             throw error
         }
+    }
+
+    @MainActor func testTunnelDrainsLargeReplyWithoutSleepingBetweenBufferedChunks() async throws {
+        _ = try await fixture(["reset": true])
+        let connection = try Connection.profile(await fixtureProfile())
+        let transport = Transport(connection)
+        defer { transport.close() }
+        let text = String(repeating: "x", count: 1024 * 1024)
+        _ = try await transport.api(["action": "send", "chat": "11111111-1111-4111-8111-111111111111",
+                                     "message": UUID().uuidString, "text": text])
+        let tunnel = try NativeTunnel(connection: connection)
+        defer { tunnel.close() }
+        _ = try await tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "list"]))
+        let started = Date()
+        let reply = try await tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "format": "markdown"]))
+        let elapsed = Date().timeIntervalSince(started)
+        print(String(format: "Warm tunnel 1 MiB state reply: %.3fs", elapsed))
+        XCTAssertEqual(reply.0, 200)
+        let state = try XCTUnwrap(JSONSerialization.jsonObject(with: reply.1) as? [String: Any])
+        let messages = try XCTUnwrap(state["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.first?["text"] as? String, text)
+        XCTAssertLessThan(elapsed, 0.6, "A 1 MiB reply must not spend 640 ms sleeping between 16 KiB reads.")
     }
 }
 

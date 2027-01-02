@@ -162,6 +162,11 @@ final class NativeTunnel {
         guard let core, Date() < deadline else { throw ConversationError("The private tunnel could not reach your Mac.", retryable: true) }
         return core
     }
+    func ready() throws -> Bool {
+        if let failure { throw failure }
+        guard let core else { throw CancellationError() }
+        return hc_ready(core)
+    }
     func request(body: Data, timeout: TimeInterval = 15, cancelled: () -> Bool = { false }) async throws -> (Int, Data) {
         diagnostics.record(.request_start)
         do {
@@ -226,6 +231,7 @@ final class NativeTunnel {
                     reusable = result.2 && result.0 < 500 && written == request.count && hc_finished(core, id) == 0
                     return (result.0, result.1)
                 }
+                continue
             }
             let finished = hc_finished(core, id); try check(finished)
             if finished == 1 { throw ConversationError("The tunnel reply was interrupted.", retryable: true) }

@@ -78,6 +78,71 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStops"))
     }
 
+    @MainActor func testBriefOutageRetriesQueuedMessageWithoutTwoSecondPollingDelay() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close(); store.connected = true }
+        await store.refresh()
+        let item = OutboxMessage(chat: try XCTUnwrap(store.saved.chat), text: "Retry as soon as the connection returns.")
+        store.saved.outbox = [item]; store.persist()
+        _ = try await fixture(["offline": true])
+        store.startPolling()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.connected, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(store.connected)
+        _ = try await fixture(["offline": false])
+        let returned = ContinuousClock.now
+        while !store.saved.outbox.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let elapsed = returned.duration(to: .now)
+        print("Brief outage queued delivery: \(elapsed)")
+        XCTAssertLessThan(elapsed, .milliseconds(500), "A brief failure must not impose the sustained-outage polling delay.")
+        XCTAssertTrue(store.connected)
+        XCTAssertTrue(store.saved.outbox.isEmpty)
+        XCTAssertEqual(store.messages.filter { $0.phoneID == item.id }.count, 1)
+        let status = try await fixture()
+        XCTAssertEqual(status["sendAttempts"] as? Int, 1)
+    }
+
+    @MainActor func testForegroundRefreshDoesNotWaitForExistingPollingInterval() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close(); store.connected = true }
+        await store.refresh()
+        store.startPolling()
+        try await Task.sleep(for: .milliseconds(100))
+        _ = try await fixture(["offline": true])
+        let resumed = ContinuousClock.now
+        store.foreground(true)
+        let deadline = resumed.advanced(by: .milliseconds(500))
+        while store.connected, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        print("Foreground state refresh: \(resumed.duration(to: .now))")
+        XCTAssertFalse(store.connected, "Foreground must refresh immediately even when the voice/background poll already exists.")
+        _ = try await fixture(["offline": false])
+    }
+
+    @MainActor func testVoiceTitleDescribesCaptureDuringConnectionRecovery() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.voiceOn = false; store.reconnecting = false; store.connected = true; store.transport?.close() }
+        await store.refresh()
+        store.connected = false
+        XCTAssertEqual(store.voiceTitle, "Start voice")
+        XCTAssertEqual(store.phase, "idle")
+        store.snapshot?.voice.phase = "speaking"; store.snapshot?.voice.message = "Speaking"
+        store.voiceOn = true; store.reconnecting = true
+        XCTAssertEqual(store.voiceTitle, "Listening", "The microphone keeps capturing during transport recovery.")
+        XCTAssertEqual(store.phase, "listening", "Live Activity must describe capture instead of a stale Mac speaking/thinking state.")
+        await store.action("mute")
+        XCTAssertEqual(store.voiceTitle, "Muted")
+        XCTAssertEqual(VoiceActivityAttributes.ContentState(phase: store.phase, muted: true, paused: false).phase, .muted)
+    }
+
     @MainActor func testToolActivitySurvivesPollingAndFollowsTranscriptPages() async throws {
         _ = try await fixture(["reset": true, "toolActivity": true])
         let transport = try await pairedTransport(); transport.close()
@@ -117,7 +182,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(store.snapshot?.tools?.isEmpty ?? true, "Tools from the previous chat must not leak into a new chat.")
     }
 
-    @MainActor func testConnectionGracePeriodAndRecoveryPreserveActionNotice() async throws {
+    @MainActor func testConnectionRecoveryPreservesActionNotice() async throws {
         _ = try await fixture(["reset": true])
         let transport = try await pairedTransport(); transport.close()
         try SavedConversation().save()
@@ -129,23 +194,15 @@ final class ProtocolTests: XCTestCase {
         _ = try await fixture(["offline": true])
         await store.refresh()
         XCTAssertFalse(store.connected)
-        XCTAssertFalse(store.connectionInterrupted, "One failed poll must not flash a connection warning.")
+        XCTAssertTrue(store.connectionNotice.isEmpty, "A retryable failure must not add routine connection chatter.")
+        try await Task.sleep(for: .milliseconds(3200))
+        XCTAssertNil(store.responseStatus, "An idle outage must not add a reconnecting banner.")
         await store.history()
         XCTAssertEqual(store.notice, notice, "Background list recovery must not replace an actionable notice.")
         _ = try await fixture(["offline": false])
         await store.refresh()
-        try await Task.sleep(for: .milliseconds(3200))
-        XCTAssertFalse(store.connectionInterrupted, "Recovery must cancel the delayed connection warning.")
+        XCTAssertTrue(store.connected)
         XCTAssertEqual(store.notice, notice, "Reconnection must not erase a storage or action failure.")
-
-        _ = try await fixture(["offline": true])
-        await store.refresh()
-        try await Task.sleep(for: .milliseconds(3200))
-        XCTAssertTrue(store.connectionInterrupted, "A sustained outage must remain discoverable.")
-        _ = try await fixture(["offline": false])
-        await store.refresh()
-        XCTAssertFalse(store.connectionInterrupted)
-        XCTAssertEqual(store.notice, notice)
     }
 
     @MainActor func testVoiceRecoveryStatusWaitsForAudioAndStopRetriesQuietly() async throws {
@@ -156,11 +213,10 @@ final class ProtocolTests: XCTestCase {
         defer { store.foreground(false); store.transport?.close(); store.connected = true }
         await store.refresh()
         store.reconnecting = true
-        try await Task.sleep(for: .milliseconds(3200))
         await store.refresh()
-        XCTAssertTrue(store.connectionInterrupted, "A successful text poll must not hide an ongoing audio outage.")
+        XCTAssertTrue(store.reconnecting, "A successful text poll must not claim audio has recovered.")
+        XCTAssertTrue(store.notice.isEmpty)
         store.reconnecting = false
-        XCTAssertFalse(store.connectionInterrupted)
         store.startVoice()
         let deadline = ContinuousClock.now.advanced(by: .seconds(10))
         while store.voiceStarting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }

@@ -109,7 +109,7 @@ final class ConversationStore {
     var messages = [Message]()
     var chats = [Chat]()
     var saved = SavedConversation()
-    var connected = false { didSet { updateConnectionStatus() } }
+    var connected = false { didSet { if connected != oldValue { updateSystemControls() } } }
     var busy = false
     var importingAttachments = false
     private var openingLink = false
@@ -127,9 +127,7 @@ final class ConversationStore {
     private var replyRoute = VoiceAudio.outputRoute
     private var spokenMessages = Set<String>()
     private(set) var handlingSiri = false
-    var reconnecting = false { didSet { updateConnectionStatus(); updateSystemControls() } }
-    private(set) var connectionInterrupted = false
-    private var connectionDelay: Task<Void, Never>?
+    var reconnecting = false { didSet { updateSystemControls() } }
     var notice = ""
     var connectionNotice = ""
     var pairingCommand = ""
@@ -166,13 +164,19 @@ final class ConversationStore {
             saveSoon()
         }
     }
-    var phase: String { voiceStarting ? "starting" : reconnecting ? "reconnecting" : voiceOn ? snapshot?.voice.phase ?? "listening" : "idle" }
+    var phase: String {
+        if (voiceStarting || voiceOn), captureLimitReached { return "paused" }
+        if voiceStarting { return "starting" }
+        if !voiceOn { return "idle" }
+        if reconnecting || !connected { return "listening" }
+        return snapshot?.voice.phase ?? "listening"
+    }
     var voiceTitle: String {
         if (voiceStarting || voiceOn), captureLimitReached { return "Microphone paused" }
         if voiceStarting { return "Voice" }
-        if reconnecting, connectionInterrupted { return "Voice unavailable" }
         if !voiceOn { return "Start voice" }
-        if snapshot?.muted == true { return "Muted" }
+        if microphoneMuted { return "Muted" }
+        if reconnecting || !connected { return "Listening" }
         return snapshot?.voice.message ?? "Listening"
     }
     init() {
@@ -241,32 +245,25 @@ final class ConversationStore {
     }
     func startPolling() {
         guard polling == nil, transport != nil else { return }
-        updateConnectionStatus()
         polling = Task { [weak self] in
+            var retryMilliseconds = 0
             while !Task.isCancelled {
                 guard let self else { return }
                 let started = ContinuousClock.now
                 await self.refresh()
                 let active = self.voiceOn || self.snapshot?.voice.phase == "thinking" || self.snapshot?.canCancel == true
-                let interval = self.connected ? (active ? 450 : 900) : 2000
+                let interval = self.connected ? (active ? 450 : 900) : retryMilliseconds
+                retryMilliseconds = self.connected ? 0 : min(max(50, retryMilliseconds * 2), 2000)
                 try? await Task.sleep(until: started.advanced(by: .milliseconds(interval)), clock: .continuous)
             }
         }
     }
-    private func updateConnectionStatus() {
-        guard transport != nil, !connected || reconnecting else {
-            connectionDelay?.cancel(); connectionDelay = nil; connectionInterrupted = false
-            return
-        }
-        guard connectionDelay == nil, !connectionInterrupted else { return }
-        connectionDelay = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            self?.connectionInterrupted = true
-            self?.connectionDelay = nil
-        }
-    }
     func foreground(_ active: Bool) {
-        if active { replyRouteChanged(); updateSystemControls(); startPolling() }
+        if active {
+            if !voiceOn && !voiceStarting && !replyOn && !replyStarting { transport?.foreground() }
+            if polling != nil { Task { await refresh() } }
+            replyRouteChanged(); updateSystemControls(); startPolling()
+        }
         else {
             persist()
             navigating?.cancel(); navigating = nil
@@ -636,7 +633,7 @@ final class ConversationStore {
         }
         if !connected {
             if !pending.isEmpty { return "Saved on iPhone" }
-            return connectionInterrupted ? "Reconnecting to your Mac…" : nil
+            return nil
         }
         if !pending.isEmpty, saved.outbox.contains(where: { $0.chat == chat && $0.error != nil }) {
             return "Retry or remove the failed message to continue."
@@ -1112,7 +1109,7 @@ final class ConversationStore {
         captureLimitReached = paused
     }
     private func pump(_ engine: VoiceAudio, id: String, chat: String, inputBytes: Int) async {
-        var retryMilliseconds = 250
+        var retryMilliseconds = 0
         var finishedQuiet = false
         while !Task.isCancelled && sessionID == id && audio === engine && (voiceOn || replyOn) {
             do {
@@ -1169,7 +1166,7 @@ final class ConversationStore {
                 }
                 engine.microphone.mute(inputBytes == 0 || microphoneMuted)
                 reconnecting = false; connected = true
-                retryMilliseconds = 250
+                retryMilliseconds = 0
                 // Pace blocked input too; network time is part of the interval.
                 if inputBytes == 0 || acknowledged != input || engine.microphone.queuedBytes < inputBytes { try await Task.sleep(until: nextExchange, clock: .continuous) }
             } catch {
@@ -1183,7 +1180,7 @@ final class ConversationStore {
                 }
                 connected = false; reconnecting = true
                 try? await Task.sleep(for: .milliseconds(retryMilliseconds))
-                retryMilliseconds = min(retryMilliseconds * 2, 2000)
+                retryMilliseconds = min(max(50, retryMilliseconds * 2), 2000)
             }
         }
     }

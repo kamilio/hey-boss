@@ -334,11 +334,8 @@ final class PersistenceTests: XCTestCase {
         let store = ConversationStore()
         defer { store.foreground(false); store.transport?.close(); store.connected = true }
         store.foreground(true)
-        let failed = ContinuousClock.now.advanced(by: .seconds(8))
-        while !store.connectionInterrupted, ContinuousClock.now < failed {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTAssertTrue(store.connectionInterrupted)
+        try await Task.sleep(for: .milliseconds(1500))
+        XCTAssertEqual(store.responseStatus, "Saved on iPhone")
         XCTAssertFalse(store.connected)
         XCTAssertNotNil(store.transport)
         XCTAssertEqual(store.messages.first?.text, "Available without a network.")
@@ -353,7 +350,6 @@ final class PersistenceTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(store.connected)
-        XCTAssertFalse(store.connectionInterrupted)
         XCTAssertEqual(store.transport?.route, "Private tunnel")
         XCTAssertTrue(store.saved.outbox.isEmpty)
         XCTAssertEqual(store.saved.chat, chat)
