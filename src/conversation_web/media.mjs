@@ -374,15 +374,10 @@ window.HeyBossMedia = {
         // Cue overlays become siblings of the image after layout.
         const hasImages=images.length!==imageStart;
         if(hasImages)for(const img of content.querySelectorAll(":is(p,li,blockquote) > img:only-child"))img.classList.add("slide-image");
-        const blocks=[];
-        for(const element of content.children){
-          if(element.matches('ul,ol'))for(const item of element.children)blocks.push(item);
-          else blocks.push(element);
-        }
         snapshot.push(`Slide ${i+1} of ${sources.length}`);
         let count=0;
-        for(const element of blocks) {
-          if(element.matches('hr'))continue;
+        function addBlock(element) {
+          if(element.localName==='hr')return;
           const ref=`s${i+1}-e${++count}`;element.dataset.slideRef=ref;refs.set(ref,element);
           let copy=element;
           if(element.firstElementChild && (hasImages || embeds.length!==embedStart) && element.querySelector('img,.slide-circuit')){
@@ -392,6 +387,11 @@ window.HeyBossMedia = {
           }
           const text=copy.textContent.trim().replace(/\s{2,}|[^\S ]/g,' ');
           snapshot.push(`[${ref}] ${text}`);
+        }
+        for(let block=content.firstElementChild;block;block=block.nextElementSibling){
+          if(block.localName==='ul' || block.localName==='ol'){
+            for(let item=block.firstElementChild;item;item=item.nextElementSibling)addBlock(item);
+          }else addBlock(block);
         }
         if(slide.notes.trim()) {
           notes??=document.createElement('template');notes.innerHTML=markdown.parse(slide.notes);
@@ -405,7 +405,7 @@ window.HeyBossMedia = {
       const current={host,viewport:host.querySelector(".slide-viewport"),canvas,pages,refs,images,labels:{},circuits:new Map(),index:0,previous:host.querySelector('button'),next:host.querySelector('button:last-child'),position:host.querySelector('[role=status]')};
       deck=current;source=encoded;image.hidden=true;get('presentationPaper').hidden=true;
       stage.classList.add('has-slides');stage.ariaLabel='Slides';stage.append(host);
-      for(const image of host.querySelectorAll('img'))image.onload=image.onerror=()=>{
+      if(images.length)for(const image of host.querySelectorAll('img'))image.onload=image.onerror=()=>{
         if(deck===current && current.pages[current.index-1]?.contains(image)){layout();panCues();}
       };
       current.previous.onclick=()=>navigate(current.index-1,true);current.next.onclick=()=>navigate(current.index+1,true);
@@ -422,7 +422,7 @@ window.HeyBossMedia = {
           if(deck!==current)return text;
           layout();
         }
-        if(host.querySelector('.slide-circuit')) {
+        if(embeds.length && host.querySelector('.slide-circuit')) {
           await loadCircuits();
           if(deck!==current)return text;
           current.activateCircuits=()=>{
