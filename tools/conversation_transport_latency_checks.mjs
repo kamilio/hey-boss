@@ -125,6 +125,14 @@ try {
         assert.equal(result.route,'local');assert.ok(result.ms<100,`${name} warm local: ${result.ms}ms`);
         assert.equal(fixture.health,health,'Warm local request waited on another health probe');
         latencies[hosted?'hostedLocalWarm':'localWarm']=result.ms;
+        // A network-change event invalidates the previously healthy LAN immediately.
+        fixture.local=false;fixture.healthDelay=1800;fixture.loseReply=true;
+        const posts=fixture.posts;
+        await page.evaluate(()=>{fixture.delay=10;dispatchEvent(new Event('online'));});
+        result=await measured();
+        assert.equal(result.route,'tunnel');assert.ok(result.ms<100,`${name} changed network: ${result.ms}ms`);
+        assert.equal(fixture.posts,posts,'Network change sent a POST to the old LAN');
+        latencies[hosted?'hostedNetworkReturn':'networkReturn']=result.ms;
       }
       await setup(true,{healthDelay:1800});
       await page.evaluate(()=>{fixture.delay=10;});
