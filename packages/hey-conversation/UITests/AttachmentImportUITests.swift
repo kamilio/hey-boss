@@ -5,6 +5,7 @@ extension ConversationUITests {
         continueAfterFailure = false
         _ = try pairFixture()
         defer { app.terminate() }
+        let messageField = app.descendants(matching: .any).matching(identifier: "message").firstMatch
         messageField.tap(); messageField.typeText("Keep this draft while I choose a file.")
         app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
         let attach = app.buttons["attachFiles"]
@@ -29,6 +30,7 @@ extension ConversationUITests {
         continueAfterFailure = false
         _ = try pairFixture()
         defer { app.terminate() }
+        let messageField = app.descendants(matching: .any).matching(identifier: "message").firstMatch
         let text = "Share this conversation message."
         messageField.tap(); messageField.typeText(text)
         app.buttons["Send message"].tap()
