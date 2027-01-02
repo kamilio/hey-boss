@@ -239,6 +239,7 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 8))
         XCTAssertFalse(app.staticTexts["notice"].exists)
         app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        XCTAssertTrue(app.staticTexts["connectionRoute"].waitForNonExistence(timeout: 5))
         shot("calm-04-offline")
         app.buttons["Chats"].tap()
         XCTAssertFalse(app.staticTexts["Chats will refresh when connected."].exists)
