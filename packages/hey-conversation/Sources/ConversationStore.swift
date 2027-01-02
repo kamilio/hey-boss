@@ -627,7 +627,11 @@ final class ConversationStore {
     var responseStatus: String? {
         guard let chat = saved.chat else { return nil }
         if cancellingTurn != nil { return connected ? "Stopping…" : "Couldn’t stop. Reconnect and try again." }
-        let pending = saved.outbox.filter { $0.chat == chat && $0.error == nil }
+        let pending = saved.outbox.filter { item in
+            item.chat == chat && item.error == nil &&
+                !messages.contains(where: { $0.phoneID?.caseInsensitiveCompare(item.id) == .orderedSame }) &&
+                snapshot?.queue?.contains(where: { $0.id.caseInsensitiveCompare(item.id) == .orderedSame }) != true
+        }
         if !connected {
             if !pending.isEmpty { return "Saved on iPhone" }
             return connectionInterrupted ? "Reconnecting to your Mac…" : nil

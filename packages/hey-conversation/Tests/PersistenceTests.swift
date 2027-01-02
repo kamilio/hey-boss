@@ -101,6 +101,29 @@ final class PersistenceTests: XCTestCase {
         XCTAssertNil(store.responseStatus, "An external Stop must not leave Sending forever.")
     }
 
+    @MainActor func testVisibleReceiptOwnsProgressBeforeAcknowledgement() async throws {
+        for queued in [false, true] {
+            _ = try await fixture(["reset": true, "holdReply": !queued, "holdQueue": queued, "holdSend": true])
+            try Connection.profile(await fixtureProfile()).save()
+            try SavedConversation().save()
+            let store = ConversationStore()
+            defer { store.foreground(false); store.transport?.close() }
+            await store.refresh(); if store.speakReplies { store.toggleSpeakReplies() }
+            store.draft = "Receipt before acknowledgement."
+            await store.send()
+            let id = try XCTUnwrap(store.saved.outbox.first?.id)
+            for _ in 0..<100 {
+                if (try await fixture()["pendingActions"] as? [Any])?.count == 1 { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            await store.refresh()
+            XCTAssertEqual(store.saved.outbox.first?.id, id, "A visible receipt must not discard the durable ACK retry record.")
+            XCTAssertEqual(store.responseStatus, queued ? nil : "Thinking…")
+            _ = try await fixture(["releaseActions": true])
+            try await waitForConversation(store) { store.saved.outbox.isEmpty }
+        }
+    }
+
     @MainActor func testMalformedReceiptRetainsSameIDAndOtherChatsStillDrain() async throws {
         _ = try await fixture(["reset": true, "malformedAck": true])
         try Connection.profile(await fixtureProfile()).save()

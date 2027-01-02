@@ -146,7 +146,7 @@ final class SpokenReplyTests: XCTestCase {
         let first = Task { await store.handleSiriRequest() }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         var pending = try await fixture()
-        while (pending["pendingActions"] as? [[String: Any]])?.contains(where: { $0["action"] as? String == "send" }) != true,
+        while (pending["pendingActions"] as? [[String: Any]])?.contains(where: { $0["action"] as? String == "queue" }) != true,
               ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20)); pending = try await fixture()
         }
