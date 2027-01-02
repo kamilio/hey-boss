@@ -129,8 +129,8 @@ final class ConnectionDiagnostics {
                           elapsed_ms: UInt64(max(0, (now - started) * 1000)), error: error, status: status, route: route)
         guard let data = try? JSONEncoder().encode(event), data.count <= 4096 else { return }
         logger.info("\(String(decoding: data, as: UTF8.self), privacy: .public)")
-        guard request != nil, pending.count < 16 else { return }
-        pending.append(data)
+        guard request != nil else { return }
+        if pending.count < 16 { pending.append(data) }
         sendPending()
     }
 
