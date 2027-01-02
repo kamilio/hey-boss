@@ -104,11 +104,6 @@ import Observation
         guard self.utterance === utterance else { return }
         progress = Double(characterRange.location) / Double(max(1, utterance.speechString.utf16.count))
     }
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
-        guard self.utterance === utterance else { return }
-        state = .paused
-        releaseAudio()
-    }
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         guard self.utterance === utterance else { return }
         self.utterance = nil; progress = 1; state = .finished
