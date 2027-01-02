@@ -1443,12 +1443,12 @@ async function checkRelease(force=false) {
         const changed=()=>{if(worker.state==='installed')finish();else if(worker.state==='redundant')finish(Error('App download incomplete'));};
         worker.addEventListener('statechange',changed);changed();
       });
-    } else if((!installed.complete || failedRequests>=3) && releaseSafe() && sessionStorage.getItem('conversation-repaired-release')!==latest.revision) {
+    } else if(failedRequests>=3 && releaseSafe() && sessionStorage.getItem('conversation-repaired-release')!==latest.revision) {
       await workerRequest(registration.active,'repair-release');
       sessionStorage.setItem('conversation-repaired-release',latest.revision);
       reloadRelease(latest.revision);
       return;
-    }
+    } else if(installed.complete===false)await enableOffline();
     if(registration.waiting)await workerRequest(registration.waiting,'activate-release',5000);
   })().catch(()=>{}).finally(()=>{releaseCheck=null;});
 }
@@ -1492,7 +1492,6 @@ async function enableOffline() {
     });
     void navigator.storage?.persist?.().catch(()=>{});
     $('offlineNotice').hidden=true;
-    void checkRelease();
   }
   catch(e) {
     console.warn('Offline setup failed:',e);
@@ -1507,9 +1506,9 @@ addEventListener('phone-connection',event=>{
   $('remoteNotice').hidden=!event.detail;
 });
 addEventListener('phone-route',event=>{route=event.detail;text($('connectionRoute'),connected ? route : 'Reconnecting');});
-$('retryOffline').onclick=()=>{void enableOffline();void checkRelease(true);};
+$('retryOffline').onclick=()=>{void enableOffline().then(()=>checkRelease(true));};
 // Give the first chat and sidebar priority over downloading the offline shell.
-requestAnimationFrame(()=>requestAnimationFrame(()=>{void enableOffline();void checkRelease();}));
+requestAnimationFrame(()=>requestAnimationFrame(()=>{void enableOffline().then(()=>checkRelease());}));
 addEventListener('pageshow',()=>{if(away){away=false;void reconnect();void checkRelease(true);}});
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden && voice) {holdScreen(voice);voice.ctx.resume().catch(()=>{});pump(voice);}

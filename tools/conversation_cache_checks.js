@@ -8,16 +8,27 @@ async (page,fixture)=>{
   });
   await page.reload();
   await page.waitForFunction(()=>getComputedStyle(document.body).display==='flex');
+  await page.waitForFunction(()=>releaseChecked && !releaseCheck && !document.querySelector('#retryOffline').disabled);
   if(!await page.evaluate(async()=>!!await caches.match('/app.css')))throw Error('Missing cache entry did not repair online');
   await page.evaluate(async()=>{
     const cache=await caches.open((await workerRequest(navigator.serviceWorker.controller,'release-status')).cacheName);
     await cache.delete('/mic.js');
+    window.beforeRetry=true;
   });
   fixture.offline=true;await page.evaluate(()=>enableOffline());
   if(await page.locator('#offlineNotice').isHidden())throw Error('Missing unused resource claimed offline readiness');
+  fixture.offline=false;
+  await page.evaluate(()=>checkRelease(true));
+  if(!await page.evaluate(()=>window.beforeRetry && !sessionStorage.getItem('conversation-repaired-release')))throw Error('Missing asset triggered a full page repair');
+  await page.evaluate(async()=>{
+    const status=await workerRequest(navigator.serviceWorker.controller,'release-status');
+    if(!status.complete || !document.querySelector('#offlineNotice').hidden)throw Error('Background repair left offline mode unavailable');
+    await (await caches.open(status.cacheName)).delete('/mic.js');
+  });
+  fixture.offline=true;await page.evaluate(()=>enableOffline());
   fixture.offline=false;await page.locator('#retryOffline').click();
   await page.waitForFunction(()=>document.querySelector('#offlineNotice').hidden);
-  if(!await page.evaluate(async()=>!!await caches.match('/mic.js')))throw Error('Retry did not repair an unused cached resource');
+  if(!await page.evaluate(async()=>window.beforeRetry && (await workerRequest(navigator.serviceWorker.controller,'release-status')).complete))throw Error('Retry did not repair an unused cached resource');
   fixture.offline=true;
   await page.goto(origin+'/?from=home',{waitUntil:'domcontentloaded'});
   if(!await page.locator('#draft').isVisible())throw Error('Home Screen navigation did not load offline');
