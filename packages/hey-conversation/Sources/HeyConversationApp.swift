@@ -33,6 +33,11 @@ struct HeyConversationApp: App {
     @State private var store = ConversationStore()
     @State private var screenOrientation: String?
     @Environment(\.scenePhase) private var scenePhase
+    private var siriReady: Bool {
+        scenePhase == .active && store.connected && !store.busy && !store.voiceStarting && !store.replyStarting
+            && !store.handlingSiri && store.saved.chat != nil && store.snapshot?.chat == store.saved.chat
+            && !SiriRequests.shared.pending.isEmpty
+    }
     var body: some Scene {
         WindowGroup {
             if NSClassFromString("XCTestCase") != nil {
@@ -47,12 +52,17 @@ struct HeyConversationApp: App {
                     screenOrientation = orientation
                     Task { await store.refresh() }
                 }
+                .onChange(of: siriReady, initial: true) { _, ready in
+                    if ready { Task { await store.handleSiriRequest() } }
+                }
                 .onChange(of: scenePhase) { _, phase in store.foreground(phase == .active) }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
                     if notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue { store.interrupted() }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { notification in
-                    if notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { store.interrupted() }
+                    let disconnected = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue
+                    store.replyRouteChanged(disconnected: disconnected)
+                    if disconnected { store.interrupted() }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in store.interrupted() }
             }
@@ -539,6 +549,11 @@ struct ConversationView: View {
             } else {
                 icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
                     .accessibilityIdentifier("startVoice")
+                    icon("Speak replies", store.speakReplies ? "speaker.wave.2" : "speaker.slash") { store.toggleSpeakReplies() }
+                        .foregroundStyle(store.speakReplies ? ConversationColors.active : ConversationColors.muted)
+                        .accessibilityIdentifier("speakReplies")
+                        .accessibilityValue(store.speakReplies ? "On" : "Off")
+                        .accessibilityHint("Reads new replies to typed messages. Does not turn on the microphone.")
                 if store.snapshot?.canCancel == true {
                     icon("Stop reply", "stop.fill") { Task { await store.action("cancel") } }
                 }

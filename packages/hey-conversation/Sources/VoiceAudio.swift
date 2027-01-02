@@ -146,8 +146,20 @@ final class VoiceAudio {
         guard let playbackChanged else { return }
         Task { @MainActor in playbackChanged(playing) }
     }
-    func start() async throws {
-        if AVAudioApplication.shared.recordPermission != .granted {
+    private var replyRoute: [String]?
+
+    nonisolated static func automaticallySpeaks(port: AVAudioSession.Port, name: String) -> Bool {
+        if port == .headphones { return true }
+        // A2DP/HFP also describe speakers and cars. Never infer headphones from
+        // voice processing or spatial audio support; both can be external speakers.
+        return [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE].contains(port)
+            && name.range(of: #"\bAirPods\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    nonisolated static var outputRoute: [String] {
+        AVAudioSession.sharedInstance().currentRoute.outputs.map(\.uid).sorted()
+    }
+    func start(playbackOnly: Bool = false) async throws {
+        if !playbackOnly && AVAudioApplication.shared.recordPermission != .granted {
             guard await AVAudioApplication.requestRecordPermission() else { throw ConversationError("Allow microphone access in Settings to start voice.") }
         }
         try Task.checkCancellation()
@@ -155,15 +167,31 @@ final class VoiceAudio {
         if let previous = Self.sessionOwner, previous !== self { previous.stop() }
         try Task.checkCancellation()
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+        replyRoute = playbackOnly ? Self.outputRoute : nil
+        if playbackOnly {
+            microphone.mute(true)
+            try session.setCategory(.playback, mode: .spokenAudio)
+            // Have iOS interrupt at disconnect, before app notification delivery.
+            try session.setPrefersInterruptionOnRouteDisconnect(true)
+        } else {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+        }
         try session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
         Self.sessionOwner = self
         do {
+            try checkReplyRoute()
             engine.attach(player); engine.connect(player, to: engine.mainMixerNode, format: output)
-            try configureInput()
+            if !playbackOnly { try configureInput() }
             engine.prepare(); try engine.start(); player.play()
         } catch { stop(); throw error }
+    }
+    private func checkReplyRoute() throws {
+        guard let replyRoute else { return }
+        guard !replyRoute.isEmpty, replyRoute == Self.outputRoute else {
+            stop()
+            throw ConversationError("Audio output changed. Send a new message to hear its reply.")
+        }
     }
     private func configureInput() throws {
         let input = engine.inputNode
@@ -210,7 +238,12 @@ final class VoiceAudio {
     func recoverIfNeeded() throws -> Bool {
         try Task.checkCancellation()
         guard !stopped, Self.sessionOwner === self else { throw CancellationError() }
+        try checkReplyRoute()
         guard !engine.isRunning || microphone.captureStalled else { return false }
+        if replyRoute != nil {
+            stop()
+            throw ConversationError("Spoken reply stopped. Send a new message to hear its reply.")
+        }
         engine.stop()
         // Route reconfiguration can stop AVAudioEngine without ending the call.
         // Rebuild the capture converter for its current hardware format.
@@ -223,6 +256,7 @@ final class VoiceAudio {
     func playback(_ response: [String: Any]) throws {
         try Task.checkCancellation()
         guard !stopped, Self.sessionOwner === self else { throw CancellationError() }
+        try checkReplyRoute()
         let next = response["generation"] as? Int ?? generation
         let paused = response["paused"] as? Bool ?? false
         if generation != next || paused {
