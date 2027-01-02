@@ -625,7 +625,7 @@ final class ConversationStore {
     }
     var responseStatus: String? {
         guard let chat = saved.chat else { return nil }
-        if cancellingTurn != nil { return connected ? "Stopping…" : "Couldn’t stop. Reconnect and try again." }
+        if cancellingTurn != nil { return connected ? "Stopping…" : "Reconnecting to stop…" }
         let pending = saved.outbox.filter { item in
             item.chat == chat && item.error == nil &&
                 !messages.contains(where: { $0.phoneID?.caseInsensitiveCompare(item.id) == .orderedSame }) &&
@@ -911,13 +911,32 @@ final class ConversationStore {
             return
         }
         do {
-            let result = try await call(action, fields)
+            var result: [String: Any]
+            var retryMilliseconds = 250
+            while true {
+                guard selection == currentSelection, sessionID == requestedSession, transport === currentTransport, !Task.isCancelled else { return }
+                if let cancelledTurn, snapshot?.turn != cancelledTurn { return }
+                do {
+                    result = try await call(action, fields)
+                    break
+                } catch {
+                    // Cancel is scoped to one turn on the Mac. A lost receipt may
+                    // be retried; toggles and other actions cannot be replayed.
+                    guard cancelledTurn != nil, retryableTransportError(error) else { throw error }
+                    guard selection == currentSelection, sessionID == requestedSession, transport === currentTransport, !Task.isCancelled else { return }
+                    if let cancelledTurn, snapshot?.turn != cancelledTurn { return }
+                    connected = false
+                    try await Task.sleep(for: .milliseconds(retryMilliseconds))
+                    retryMilliseconds = min(retryMilliseconds * 2, 2000)
+                }
+            }
             guard selection == currentSelection, sessionID == requestedSession, transport === currentTransport, !Task.isCancelled else { return }
             if let cancelledTurn, snapshot?.turn != cancelledTurn { return }
             if (deciding || cancelledTurn != nil), result["stale"] as? Bool == true {
                 refreshing = nil
                 await refresh()
                 guard selection == currentSelection, sessionID == requestedSession, transport === currentTransport else { return }
+                if let cancelledTurn, snapshot?.turn != cancelledTurn { return }
                 notice = "The reply changed. Check its current state before trying again."
                 return
             }

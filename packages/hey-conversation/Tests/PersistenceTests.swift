@@ -180,6 +180,53 @@ final class PersistenceTests: XCTestCase {
         XCTAssertTrue(store.snapshot?.queue?.isEmpty == true)
     }
 
+    @MainActor func testCancelRecoversOverNativeVPNWithoutAnotherTap() async throws {
+        _ = try await fixture(["reset": true, "holdReply": true, "localDown": true, "bridgeDown": true])
+        try Connection.profile(await fixtureProfile(udp: true)).save()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh(); if store.speakReplies { store.toggleSpeakReplies() }
+        store.draft = "Keep this exact reply until Stop arrives."
+        await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty && store.replyActive }
+        let turn = try XCTUnwrap(store.snapshot?.turn), chat = try XCTUnwrap(store.saved.chat)
+        _ = try await fixture(["cancelFailures": 2])
+        let cancel = Task { await store.action("cancel") }
+        defer { cancel.cancel() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while store.connected, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(store.cancellingTurn, turn)
+        XCTAssertEqual(store.responseStatus, "Reconnecting to stop…")
+        XCTAssertTrue(store.notice.isEmpty)
+        await cancel.value
+        XCTAssertNil(store.cancellingTurn)
+        XCTAssertFalse(store.replyActive)
+        XCTAssertTrue(store.connected)
+        XCTAssertTrue(store.notice.isEmpty)
+        let status = try await fixture()
+        let requests = try XCTUnwrap(status["actionRequests"] as? [[String: Any]]).filter { $0["action"] as? String == "cancel" }
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(requests.allSatisfy { $0["message"] as? String == turn && $0["chat"] as? String == chat })
+        XCTAssertEqual(status["bridgeOpens"] as? Int, 0)
+    }
+
+    @MainActor func testLostCancelReceiptConfirmsStoppedReplyWithoutFalseError() async throws {
+        _ = try await fixture(["reset": true, "holdReply": true, "loseCancelReply": true])
+        try Connection.profile(await fixtureProfile()).save()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh(); if store.speakReplies { store.toggleSpeakReplies() }
+        store.draft = "Stop even if the receipt is lost."
+        await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty && store.replyActive }
+        await store.action("cancel")
+        XCTAssertFalse(store.replyActive)
+        XCTAssertNil(store.cancellingTurn)
+        XCTAssertTrue(store.notice.isEmpty)
+    }
+
     @MainActor func testStaleCancelAndChatSwitchCannotConfirmWrongTurn() async throws {
         _ = try await fixture(["reset": true, "holdReply": true])
         try Connection.profile(await fixtureProfile()).save()

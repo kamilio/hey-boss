@@ -40,6 +40,7 @@ const playbackRequests=[];
 let missingQueuedSend=false, mismatchedChat=false, holdQueue=false, queuePaused=false, lostQueued=false, delayedSend=false;
 const delivered=new Set(), cancelRequests=[], resumeRequests=[];
 let holdReply=false, malformedAck=false, rejectedChat=null, staleCancel=false;
+let cancelFailures=0, loseCancelReply=false;
 const sendRequests=[];
 let deferIdleState=false, verifyDelay=false;
 const verifyingReplies=[];
@@ -111,6 +112,9 @@ async function handler(req,res) {
     if('malformedAck'in input)malformedAck=input.malformedAck;
     if('rejectedChat'in input)rejectedChat=input.rejectedChat;
     if('staleCancel'in input)staleCancel=input.staleCancel;
+    if(input.reset){cancelFailures=0;loseCancelReply=false;}
+    if('cancelFailures'in input)cancelFailures=input.cancelFailures;
+    if('loseCancelReply'in input)loseCancelReply=input.loseCancelReply;
     if(input.reset)vpnDown=false;
     if('vpnDown'in input)vpnDown=input.vpnDown;
     if(input.reset)upgradeVPN=false;
@@ -246,7 +250,7 @@ async function handler(req,res) {
   const action=['mute','pause','cancel','model','cancel_queued','resume_queue','allow','decline'].includes(p.action);
   const lifecycle=['list','open','new','stop','attachment'].includes(p.action);
   const deferred=action||lifecycle;
-  if(deferred)actionRequests.push({action:p.action,session:p.session});
+  if(deferred)actionRequests.push({action:p.action,session:p.session,chat:p.chat,message:p.message});
   const reply=value=>{
     const complete=fail=>json(fail?{status:'error',error:'Delayed action failed.'}:{status:'ok',...value});
     if((deferActions&&action)||(deferLifecycle&&lifecycle)||(holdSend&&['send','queue'].includes(p.action)))pendingActions.push({action:p.action,session:p.session,complete});
@@ -352,9 +356,10 @@ async function handler(req,res) {
       return reply(legacyMuteAck?{}:{muted});
     case 'pause':paused=!paused;return reply({});
     case 'cancel':
+      if(cancelFailures>0){cancelFailures--;return json({},503);}
       if(staleCancel)return reply({chat:chat.id,stale:true});
-      if(chat.activeTurn===p.message){chat.activeTurn=null;approval=null;queuePaused=true;revision++;return reply({chat:chat.id});}
-      if(!replyControls||p.message!=='fixture-turn')return json({status:'error',error:'Reply has ended.'});
+      if(chat.activeTurn===p.message){chat.activeTurn=null;approval=null;queuePaused=true;revision++;if(loseCancelReply){loseCancelReply=false;res.destroy();return;}return reply({chat:chat.id});}
+      if(!replyControls||p.message!=='fixture-turn')return reply({chat:chat.id,stale:true});
       replyControls=false;paused=false;queuePaused=true;revision++;return reply({chat:chat.id});
     case 'finish':
       if(session!==p.session)return reply({stale:true});
