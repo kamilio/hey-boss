@@ -41,7 +41,9 @@ extension ConversationUITests {
         let share = app.buttons["Share message"]
         XCTAssertTrue(share.waitForExistence(timeout: 5))
         share.tap()
-        XCTAssertTrue(app.buttons["Copy"].waitForExistence(timeout: 10))
+        let sheet = app.otherElements["ActivityListView"]
+        XCTAssertTrue(sheet.waitForExistence(timeout: 10))
+        XCTAssertTrue(sheet.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Copy")).firstMatch.waitForExistence(timeout: 5))
         shot("attachment-share-01-message-system-sheet")
     }
 
@@ -56,7 +58,9 @@ extension ConversationUITests {
         let share = app.buttons["Share file"]
         XCTAssertTrue(share.waitForExistence(timeout: 5))
         share.tap()
-        XCTAssertTrue(app.buttons["Copy"].waitForExistence(timeout: 10))
+        let sheet = app.otherElements["ActivityListView"]
+        XCTAssertTrue(sheet.waitForExistence(timeout: 10))
+        XCTAssertTrue(sheet.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Copy")).firstMatch.waitForExistence(timeout: 5))
         shot("attachment-share-02-file-system-sheet")
     }
 }
