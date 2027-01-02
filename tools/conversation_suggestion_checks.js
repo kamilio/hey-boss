@@ -7,6 +7,14 @@ async (page, fixture) => {
   const draft=page.getByRole('textbox',{name:'Message'});
   await page.waitForFunction(()=>document.getElementById('draft').placeholder===snapshot?.suggestion?.text);
   if(await draft.inputValue()!=='')throw Error('Suggestion was inserted into the draft');
+  await page.evaluate(()=>{
+    const idle=snapshot;
+    for(const blocked of [{voice:{...idle.voice,phase:'thinking'}},{voice:{...idle.voice,processing:true}},{paused:true}]) {
+      snapshot={...idle,canCancel:false,...blocked};connection();
+      if($('draft').placeholder || !$('send').disabled)throw Error('A locked or processing turn offered a stale suggestion');
+    }
+    snapshot=idle;connection();
+  });
   await draft.fill('My own reply');
   await page.waitForFunction(()=>document.getElementById('draft').placeholder==='');
   await draft.fill('');

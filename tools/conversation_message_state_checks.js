@@ -6,7 +6,7 @@ async (page,fixture={})=>{
   const errors=[],requests=[],chat='10000000-0000-4000-8000-000000000000';
   const messages=[{speaker:'Hey Boss',text:'What would you like to explore?'}];
   const suggestion={id:'suggestion-1',text:'Show me how messages are saved.'};
-  let revision=1,active=false,paused=false,compact=false,offered=null,approval=null,queue=[],offline=false;
+  let revision=1,active=false,paused=false,compact=false,offered=null,approval=null,queue=[],offline=false,badAcknowledgement=null;
   let holdState,holdSend,holdApproval,holdCancel;
   page.on('pageerror',error=>errors.push(error.message));
   await context.route(origin+'/api',async route=>{
@@ -25,6 +25,7 @@ async (page,fixture={})=>{
     if(['send','queue','cancel','allow','decline'].includes(p.action))requests.push(p);
     if(p.action==='send' || p.action==='queue'){
       if(holdSend)await holdSend.promise;
+      if(badAcknowledgement)return route.fulfill({json:{...json,...(badAcknowledgement==='wrong'?{accepted:'20000000-0000-4000-8000-000000000000'}:{})}});
       if(!messages.some(message=>message.phoneID?.toLowerCase()===p.message) && !queue.some(message=>message.id.toLowerCase()===p.message)) {
         if(p.action==='queue' && active)queue.push({id:p.message,text:p.text});
         else messages.push({speaker:'You',text:p.text,phoneID:p.message});
@@ -185,6 +186,20 @@ async (page,fixture={})=>{
     await draft.fill('Keep this draft when stopping');
     await check(()=>$('send').ariaLabel==='Queue message after this reply' && $('responseStop').checkVisibility(),'Active typed draft must retain Queue and expose its response Stop');
     if(await page.getByRole('button',{name:'Stop reply',exact:true}).count()!==1)throw Error('Typed draft exposed more than one Stop');
+    const responseStop=await page.locator('#responseStop').elementHandle();
+    await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
+    await check(()=>!$('presentation').hidden && $('responseStop').parentElement===$('presentationStatus') && $('responseStop').checkVisibility() && $('send').ariaLabel==='Queue message after this reply','Maximized active draft must move its Stop into presentation status and retain Queue');
+    if(!await responseStop.evaluate(element=>element===document.getElementById('responseStop')) || await page.getByRole('button',{name:'Stop reply',exact:true}).count()!==1)throw Error('Maximizing must move the same Stop button without duplicating it');
+    await draft.evaluate(element=>{
+      for(const options of [{isComposing:true},{keyCode:229}])
+        element.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true,...options}));
+    });
+    await check(()=>!$('presentation').hidden && $('draft').value==='Keep this draft when stopping','IME Escape must retain the maximized view and draft');
+    await screenshot('maximized');
+    await draft.press('Escape');
+    await page.waitForFunction(()=>$('presentation').hidden && !document.fullscreenElement);
+    await check(()=>$('responseStop').parentElement===$('responseStatus') && $('draft').value==='Keep this draft when stopping','Normal Escape must restore timeline Stop without changing the draft');
+    await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
     holdCancel=Promise.withResolvers();
     const stopped=page.waitForRequest(request=>request.url()===origin+'/api' && request.postDataJSON().action==='cancel');
     await page.locator('#responseStop').click();const stopRequest=(await stopped).postDataJSON();
@@ -194,12 +209,36 @@ async (page,fixture={})=>{
     await draft.fill('Keep this draft when stopping');
     holdCancel.resolve();holdCancel=null;await page.waitForFunction(()=>!snapshot.canCancel);
     if(stopRequest.chat!==chat || stopRequest.message!=='active-turn' || await draft.inputValue()!=='Keep this draft when stopping')throw Error('Response Stop must target its confirmed chat/turn and preserve the draft');
+    await check(()=>!$('presentation').hidden && !$('responseStop').checkVisibility(),'Completing Stop must preserve maximized view and remove its inactive Stop');
+    await draft.press('Escape');await responseStop.dispose();
     await draft.fill('');queue=[];paused=true;await update();
     await check(()=>snapshot.canCancel===false && snapshot.canSend===false && $('send').disabled && $('send').ariaLabel!=='Stop reply' && !$('responseStop').checkVisibility(),'Paused locked state must never expose an enabled Stop');
     const beforeLocked=requests.length;
     await page.evaluate(()=>{$('send').click();$('responseStop').click();});await draft.press('Enter');await update();
     if(requests.length!==beforeLocked)throw Error('Paused locked state issued a stop or empty submission');
     paused=false;await update();
+
+    for(const acknowledgement of ['missing','wrong']) {
+      badAcknowledgement=acknowledgement;
+      const text='Retry the '+acknowledgement+' acknowledgement',beforeRetry=requests.length;
+      await draft.fill(text);await send.click();
+      const row=page.locator('#outbox article').filter({hasText:text});
+      await row.getByRole('button',{name:'Retry',exact:true}).waitFor();
+      const attempt=requests.at(-1);
+      if(requests.length!==beforeRetry+1 || attempt.action!=='queue' || attempt.text!==text)throw Error(acknowledgement+' acknowledgement did not make exactly one submission');
+      if(!await page.evaluate(({id,text})=>{
+        const item=queued().find(item=>item.id===id);
+        return item?.text===text && item.chat===chat && item.error==='Delivery was not confirmed. Retry this saved message.' && $('responseStatus').textContent.trim()==='Message not sent';
+      },{id:attempt.message,text}))throw Error(acknowledgement+' acknowledgement lost its payload, message ID or saved delivery error');
+      await update();
+      if(requests.length!==beforeRetry+1 || !await row.getByRole('button',{name:'Retry',exact:true}).isVisible())throw Error(acknowledgement+' acknowledgement retried without an explicit Retry');
+      badAcknowledgement=null;
+      await row.getByRole('button',{name:'Retry',exact:true}).click();
+      await page.waitForFunction(text=>queued().length===0 && snapshot.messages?.at(-1)?.text===text,text);
+      const retry=requests.at(-1);
+      if(requests.length!==beforeRetry+2 || retry.message!==attempt.message || retry.chat!==attempt.chat || retry.text!==attempt.text || JSON.stringify(retry.files)!==JSON.stringify(attempt.files))
+        throw Error(acknowledgement+' acknowledgement Retry must resend the same message ID, chat and payload exactly once');
+    }
     offline=true;
     await page.evaluate(()=>dispatchEvent(new Event('offline')));
     await draft.fill('Keep this message while offline');await send.click();
@@ -207,9 +246,9 @@ async (page,fixture={})=>{
     await page.reload();
     await page.waitForFunction(()=>$('responseStatus').textContent.trim()==='Saved offline');
     await check(()=>queued().length===1 && queued()[0].text==='Keep this message while offline','Reload lost the saved offline message');
-    if(requests.filter(p=>p.action==='send' || p.action==='queue').length!==5)throw Error('Offline submission unexpectedly reached the API');
+    if(requests.filter(p=>p.action==='send' || p.action==='queue').length!==9)throw Error('Offline submission unexpectedly reached the API');
     if(errors.length)throw Error(errors.join('\n'));
-    return 'Message state: raw-empty suggestions, durable Sending, state-before-ack deduplication, cached controls, completed empty turn, Queue/Stop with preserved draft, locked pause, guarded Enter, delayed approval and Saved offline passed';
+    return 'Message state: raw-empty suggestions, durable Sending, state-before-ack deduplication, cached controls, completed empty turn, maximized Stop with preserved draft, guarded Enter/Escape, malformed acknowledgement Retry, locked pause, delayed approval and Saved offline passed';
   } finally {
     holdState?.resolve();holdSend?.resolve();holdApproval?.resolve();holdCancel?.resolve();await context.close();
   }

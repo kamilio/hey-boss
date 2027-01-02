@@ -15,7 +15,7 @@ async (page,fixture={})=>{
     if(p.action==='list')r.chats=[{id:first,title:'Conversation flow'},{id:second,title:'Empty conversation'}];
     if(p.action==='open'){chat=p.chat;revision++;r.chat=chat;}
     if(p.action==='state'){
-      Object.assign(r,{chat,revision,start:0,end:chat===first?messages.length:0,canSend:true,canCancel:phase==='thinking',passage:chat===first?passage:'',spoken,word,paused,voice:{phase:chat===first?phase:'idle',message:paused?'Paused':phase==='thinking'?'Thinking':'Speaking',detail:'Voice off'}});
+      Object.assign(r,{chat,revision,start:0,end:chat===first?messages.length:0,canSend:true,canCancel:['thinking','speaking'].includes(phase),passage:chat===first?passage:'',spoken,word,paused,voice:{phase:chat===first?phase:'idle',message:paused?'Paused':phase==='thinking'?'Thinking':'Speaking',detail:'Voice off'}});
       if(p.revision!==revision)Object.assign(r,{messages:chat===first?messages:[],visuals:chat===first?visuals:[],tools:[]});
     }
     if(p.action==='image'){
@@ -47,7 +47,7 @@ async (page,fixture={})=>{
         return innerHeight>innerWidth || innerWidth<=600?reply.top>=media.bottom:reply.left>=media.right;
       },name+': wrong orientation layout');
       await check(()=>$('spokenText').querySelector('mark')?.textContent==='queue' && $('liveReply').querySelector('mark')?.textContent==='queue','Current word must match native UTF-16 range');
-      await check(()=>$('voiceState').checkVisibility() && document.querySelector('#voiceState use')?.getAttribute('href')==='#i-speaker' && $('status').textContent==='Speaking' && !$('presentationStatus').textContent,'Speaking must show the native speaker icon without a visible activity label');
+      await check(()=>$('voiceState').checkVisibility() && document.querySelector('#voiceState use')?.getAttribute('href')==='#i-speaker' && $('status').textContent==='Speaking' && $('presentationStatus').textContent==='Speaking','Speaking must show the native speaker icon and response status');
       if(width>=800 && height>=500)await page.locator('#chats').waitFor({state:'visible'});
       else {
         await page.getByRole('button',{name:'Chats',exact:true}).click();

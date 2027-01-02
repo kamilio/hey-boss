@@ -113,7 +113,11 @@ async function addFiles(files) {
       if(!data.size || data.size>5*1024*1024)throw Error(data.name+' must be between 1 byte and 5 MB.');
       const file={id:crypto.randomUUID(),name:data.name,type:data.type || 'application/octet-stream',size:data.size};
       await fileStore('put',{...file,chat:target,data:await data.arrayBuffer()});
-      try {localStorage.setItem(filesKey(target),JSON.stringify([...draftFiles(target),file]));}
+      try {
+        const saved=draftFiles(target);
+        if(saved.length>=5)throw Error('Attach up to five files per message.');
+        localStorage.setItem(filesKey(target),JSON.stringify([...saved,file]));
+      }
       catch(e){await fileStore('delete',file.id);throw e;}
     }
     });
@@ -121,7 +125,7 @@ async function addFiles(files) {
 }
 function queuedItem(id) {
   const item=JSON.parse(localStorage.getItem(queuePrefix+id)), cancel=JSON.parse(localStorage.getItem(queuePrefix+id+':cancel'));
-  if(cancel)cancel.attempted ||= item?.attempted || (!!cancel.chat && !item);
+  if(cancel){cancel.chat ||= item?.chat;cancel.attempted ||= item?.attempted || !item;}
   return cancel || item;
 }
 function queued() {
@@ -139,6 +143,7 @@ let consumedSuggestion=null;
 function suggestedMessage() {
   const offered=snapshot?.suggestion;
   return connected && !starting && !voice && snapshot?.chat===chat && snapshot.canSend && !snapshot.approval &&
+    snapshot.voice.phase==='idle' && !snapshot.paused && !snapshot.voice.processing &&
     !$('draft').value && !draftFiles(chat).length && !addingFiles && !pendingSelection && !cachedView && !snapshot.canCancel && !pendingReplies.has(chat) && !queued().some(item=>item.chat===chat) &&
     !snapshot.queue?.length && offered?.text && offered.id!==consumedSuggestion ? offered : null;
 }
@@ -164,7 +169,11 @@ function responseStatus() {
   if(next!==$('responseStatus') && $('responseStatus').nextSibling!==next)outbox.parentNode.insertBefore($('responseStatus'),next);
   $('responseStatus').toggleAttribute('data-busy',['Sending','Uploading','Thinking','Working','Stopping','Submitting decision'].includes(label));
   if(label)$('empty').hidden=true;
-  if(!$('presentation').hidden)text($('presentationStatus'),label || (!$('liveReply').textContent && snapshot?.voice.phase==='idle' ? 'Start a conversation' : ''));
+  const presentation=$('presentationStatus');
+  text(presentation.firstElementChild,label || (!$('liveReply').textContent && snapshot?.voice.phase==='idle' ? 'Start a conversation' : ''));
+  presentation.hidden=!presentation.firstElementChild.textContent;
+  const host=$('presentation').hidden ? $('responseStatus') : presentation;
+  if($('responseStop').parentNode!==host)host.append($('responseStop'));
 }
 function connection() {
   modelSettings();
@@ -266,7 +275,7 @@ function outbox() {
     text(row.firstChild,[item.text,...(item.files || []).map(f=>f.name)].filter(Boolean).join('\n'));
     text(row.children[1],item.error || (item.cancelled ? (connected ? 'Cancelling' : 'Cancellation saved · waiting for connection') : !item.chat ? (connected && chat ? 'Queued · choose Send here to send in this chat' : 'Queued · waiting for connection') : item.remote ? (snapshot.queuePaused ? 'Queued · paused' : 'Queued · waiting for this turn to finish') : (item.chat!==chat ? 'Queued in another chat' : connected ? (snapshot?.canSend ? 'Queued · ready to send' : 'Queued · waiting for this turn to finish') : 'Queued · waiting for connection')));
     const action=row.children[2];
-    action.hidden=(item.remote && !item.error) || (!item.error && !!item.chat && item.chat===chat);
+    action.hidden=(item.cancelled && !item.chat) || (item.remote && !item.error) || (!item.error && !!item.chat && item.chat===chat);
     action.disabled=!item.chat && (!connected || !chat);
     text(action,!item.chat ? 'Send here' : item.chat!==chat ? 'Open chat' : 'Retry');
     action.onclick=async()=>{try{
@@ -305,9 +314,10 @@ function outbox() {
 }
 async function cancelQueued(item) {
   if(item.attempted || item.remote) {
+    if(!item.chat)throw Error('Cannot confirm cancellation without the original chat.');
     if(!connected)return;
     const result=await api('cancel_queued',{chat:item.chat,message:item.id});
-    if(result.stale)throw Error('Could not confirm cancellation. Retry when this chat reconnects.');
+    if(result.stale || result.chat!==item.chat || typeof result.cancelled!=='boolean')throw Error('Cancellation was not confirmed. Retry this saved cancellation.');
     if(result.cancelled===false)notice(Error('This message already started. Open its chat and stop the reply.'));
   }
   localStorage.removeItem(queuePrefix+item.id);
@@ -358,7 +368,7 @@ async function flushQueue() {
         item.attempted=true;localStorage.setItem(queuePrefix+item.id,JSON.stringify(item));
         if(pendingReplies.get(item.chat)?.id===item.id){pendingReplies.get(item.chat).uploading=false;connection();}
         const result=await api('queue',{chat:item.chat,text:item.text,message:item.id,files:(item.files || []).map(f=>f.id),speakReply:voice?.playbackOnly && item.speechSession===voice.id});
-        if(result.accepted?.toLowerCase()!==item.id) continue;
+        if(typeof result.accepted!=='string' || result.accepted.toLowerCase()!==item.id)throw Error('Delivery was not confirmed. Retry this saved message.');
         sent=true;waiting.delete(item.chat);
         const latest=queuedItem(item.id);
         if(latest?.cancelled)await cancelQueued(latest);
@@ -1217,6 +1227,7 @@ function maximizeConversation() {
   }
   if(before!=null){before=null;rendered=null;void refresh().catch(notice);}
   updatePresentation(snapshot);
+  responseStatus();
   presentationView.setActive(true);
 }
 function minimizeConversation() {
@@ -1227,6 +1238,7 @@ function minimizeConversation() {
   $('timeline').scrollTop=timelinePosition;
   if(presentationFullscreen && document.fullscreenElement)void document.exitFullscreen().catch(()=>{});
   presentationFullscreen=false;$('maximize').focus({preventScroll:true});
+  responseStatus();
 }
 $('maximize').onclick=()=>{$('presentation').hidden?maximizeConversation():minimizeConversation();};
 document.addEventListener('fullscreenchange',()=>{if(presentationFullscreen && !document.fullscreenElement)minimizeConversation();});
@@ -1303,7 +1315,7 @@ function updatePresentation(s) {
     reply.toggleAttribute('data-html',!!source?.querySelector('p, h1, h2, h3, pre, ul, ol, table'));
     presentationWord={};if(follow)pane.scrollTop=pane.scrollHeight;
   }
-  text($('presentationStatus'),!content && s.voice.phase==='idle'?'Start a conversation':'');
+  text($('presentationStatus').firstElementChild,!content && s.voice.phase==='idle'?'Start a conversation':'');
   const passage=s.passage || '', end=Math.min(passage.length,s.spoken || 0);
   // Older Macs provide only the end of the current word.
   let start=s.word?.location ?? end;
@@ -1415,12 +1427,13 @@ $('send').onclick=$('responseStop').onclick=async e=>{
   e.preventDefault();
   const state=snapshot;
   if(!connected || pendingSelection || cachedView || state?.chat!==chat || !state.canCancel || cancelling)return;
-  const request=cancelling={chat:state.chat,turn:state.turn};connection();
+  const request=cancelling={chat:state.chat,turn:state.turn,selection:chatSelection};connection();
   try {
     const result=await api('cancel',{chat:request.chat,message:request.turn});
+    if(chat!==request.chat || chatSelection!==request.selection || snapshot?.turn!==request.turn)return;
     if(result.stale)throw Error('This reply has changed. Check its current state before stopping it.');
     await refresh();
-  }catch(e){notice(e);}finally{if(cancelling===request)cancelling=null;connection();}
+  }catch(e){if(chat===request.chat && chatSelection===request.selection && snapshot?.turn===request.turn)notice(e);}finally{if(cancelling===request)cancelling=null;connection();}
 };
 act('resumeQueue',async()=>{
   if(pendingSelection || cachedView || snapshot?.chat!==chat)return;
@@ -1457,12 +1470,13 @@ act('earlier',async()=>{before=snapshot.start;rendered=null;await refresh();});
 act('latest',async()=>{before=null;rendered=null;await refresh();});
 for (const action of ['allow','decline']) $(action).onclick=async()=>{
   if(deciding || !connected || pendingSelection || cachedView || snapshot?.chat!==chat || !snapshot.approval)return;
-  const request=deciding={chat:snapshot.chat,id:snapshot.approval.id};connection();
+  const request=deciding={chat:snapshot.chat,id:snapshot.approval.id,selection:chatSelection};connection();
   try {
     const result=await api(action,{chat:request.chat,text:request.id});
+    if(chat!==request.chat || chatSelection!==request.selection || snapshot?.approval?.id!==request.id)return;
     if(result.stale)throw Error('This approval has changed. Review the current request.');
     await refresh();
-  }catch(e){notice(e);}finally{if(deciding===request)deciding=null;connection();}
+  }catch(e){if(chat===request.chat && chatSelection===request.selection && snapshot?.approval?.id===request.id)notice(e);}finally{if(deciding===request)deciding=null;connection();}
 };
 for(const id of ['fresh','newChat']) act(id,async()=>{ await switchConversation('new'); if(!wide.matches)$('chats').close(); });
 $('draft').onkeydown = e => {

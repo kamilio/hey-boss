@@ -6,8 +6,8 @@ async (page, fixture) => {
   const first='10000000-0000-4000-8000-000000000000',second='20000000-0000-4000-8000-000000000000';
   const deleted='90000000-0000-4000-8000-000000000000';
   const gate=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};};
-  const requests=[],remote=new Map();
-  let offline=false,offlineTab,loseReply=false,busy=true,oldControls=false,heldSend,heldOpen,heldState,revision=1;
+  const requests=[],remote=new Map(),cancelReplies=new Map();
+  let offline=false,offlineTab,loseReply=false,busy=true,oldControls=false,heldSend,heldOpen,heldState,heldAction,revision=1;
   await context.route(origin+'/api',async route=>{
     const p=route.request().postDataJSON(),result={status:'ok'},target=p.chat || first;
     requests.push(p);
@@ -35,7 +35,13 @@ async (page, fixture) => {
     }
     if(p.action==='cancel_queued') {
       if(target===deleted)return route.fulfill({json:{status:'error',error:'Chat not found.'}});
+      if(cancelReplies.has(p.message))return route.fulfill({json:cancelReplies.get(p.message)});
+      Object.assign(result,{chat:target,cancelled:true});
       remote.delete(p.message);revision++;
+    }
+    if(p.action===heldAction?.action) {
+      const action=heldAction;action.entered.resolve();await action.release.promise;
+      Object.assign(result,action.reply);
     }
     await route.fulfill({json:result});
   });
@@ -204,6 +210,96 @@ async (page, fixture) => {
     await page.locator('#draft').fill('');
     oldControls=false;busy=false;remote.clear();revision++;await page.evaluate(()=>refresh());
 
+    // A stale unbound cancellation must inherit the chat chosen by actual Send here.
+    const unbound=await page.evaluate(()=>{
+      const item={id:crypto.randomUUID(),chat:null,text:'Bind here, then cancel the stale unbound copy',created:Date.now()};
+      localStorage.setItem(queuePrefix+item.id,JSON.stringify(item));outbox();return item;
+    });
+    heldSend={entered:gate(),release:gate()};
+    await page.getByRole('button',{name:'Send here',exact:true}).click();await heldSend.entered.promise;
+    if(!await page.evaluate(({id,target})=>queuedItem(id)?.chat===target && pendingReplies.get(target)?.id===id,{id:unbound.id,target:second}))
+      throw Error('Send here did not bind the unassigned item before its held acknowledgement');
+    await page.evaluate(item=>{
+      localStorage.setItem(queuePrefix+item.id+':cancel',JSON.stringify({...item,cancelled:true}));
+    },unbound);
+    heldSend.release.resolve();heldSend=null;
+    await page.waitForFunction(id=>!queuedItem(id) && !sending,unbound.id);
+    await page.evaluate(()=>refresh());
+    const boundCancellation=requests.filter(p=>p.action==='cancel_queued' && p.message===unbound.id);
+    if(!boundCancellation.length || boundCancellation.some(p=>p.chat!==second) ||
+      sends().filter(p=>p.message===unbound.id && p.chat===second).length!==1 ||
+      !await page.evaluate(()=>!pendingReplies.has(chat) && $('responseStatus').hidden))
+      throw Error('Stale unbound cancellation used the default chat or left Send here pending');
+
+    // An attempted item with no recoverable chat must retain its error, never cancel the default chat.
+    const unknown=await page.evaluate(()=>{
+      const item={id:crypto.randomUUID(),chat:null,text:'Unknown original chat',created:Date.now(),attempted:true,cancelled:true};
+      localStorage.setItem(queuePrefix+item.id+':cancel',JSON.stringify(item));return item.id;
+    });
+    await page.evaluate(()=>flushQueue());
+    await page.reload();await page.waitForFunction(()=>connected && !sending);
+    if(!await page.evaluate(id=>{
+      const item=queuedItem(id);
+      return item?.cancelled===true && item.attempted===true && item.chat==null && /original chat/i.test(item.error);
+    },unknown) || requests.some(p=>p.action==='cancel_queued' && p.message===unknown))
+      throw Error('Unknown-chat cancellation lost its intent/error or issued a default-chat cancellation');
+    await page.evaluate(id=>{localStorage.removeItem(queuePrefix+id+':cancel');outbox();connection();},unknown);
+
+    // A cancellation needs a receipt for this chat; malformed receipts wait for explicit Retry.
+    for(const reply of [{},{status:'ok'},{status:'ok',chat:first,cancelled:true}]) {
+      const item=await page.evaluate(()=>{
+        const item={id:crypto.randomUUID(),chat,text:'Retry unconfirmed cancellation',created:Date.now(),attempted:true,cancelled:true};
+        localStorage.setItem(queuePrefix+item.id+':cancel',JSON.stringify(item));outbox();return item;
+      });
+      remote.set(item.id,item);cancelReplies.set(item.id,reply);
+      await page.evaluate(()=>flushQueue());
+      await page.evaluate(async()=>{await refresh();await flushQueue();});
+      if(!await page.evaluate(id=>{
+        const saved=queuedItem(id);
+        return !!localStorage.getItem(queuePrefix+id+':cancel') && saved?.cancelled && saved.attempted && !!saved.error;
+      },item.id) || requests.filter(p=>p.action==='cancel_queued' && p.message===item.id).length!==1)
+        throw Error('Unconfirmed cancellation lost its intent/error or automatically retried');
+      cancelReplies.delete(item.id);
+      await page.locator('#outbox article').filter({hasText:item.text}).getByRole('button',{name:'Retry',exact:true}).click();
+      await page.waitForFunction(id=>!queuedItem(id) && !sending,item.id);
+      if(remote.has(item.id) || requests.filter(p=>p.action==='cancel_queued' && p.message===item.id && p.chat===second).length!==2)
+        throw Error('Explicit Retry did not confirm and clear the saved cancellation');
+    }
+    const started=await page.evaluate(()=>{
+      const item={id:crypto.randomUUID(),chat,text:'Already started elsewhere',created:Date.now(),attempted:true,cancelled:true};
+      localStorage.setItem(queuePrefix+item.id+':cancel',JSON.stringify(item));return item.id;
+    });
+    cancelReplies.set(started,{status:'ok',chat:second,cancelled:false});
+    await page.evaluate(()=>flushQueue());
+    if(await page.evaluate(id=>!!queuedItem(id),started) || !/already started/i.test(await page.locator('#notice').textContent()))
+      throw Error('A matching already-started receipt did not clear intent and explain the result');
+    cancelReplies.delete(started);
+
+    // Late Stop/Allow success-with-stale or error replies belong to the original selection.
+    for(const action of ['cancel','allow'])for(const reply of [{stale:true},{status:'error',error:'The old action failed'}]) {
+      busy=true;oldControls=action==='allow';revision++;
+      await page.evaluate(id=>switchConversation('open',{chat:id}),first);
+      await page.locator('#draft').fill('');
+      heldAction={action,reply,entered:gate(),release:gate()};
+      await page.locator(action==='cancel'?'#send':'#allow').click();await heldAction.entered.promise;
+      const request=requests.filter(p=>p.action===action).at(-1);
+      if(request.chat!==first || (action==='cancel'?request.message!==first:request.text!=='approval-a'))
+        throw Error('Delayed action did not capture the first chat turn/approval');
+      busy=false;oldControls=false;revision++;
+      await page.evaluate(id=>switchConversation('open',{chat:id}),second);
+      const current=await page.evaluate(()=>{
+        notice(Error('Keep the second chat notice'));
+        return {notice:$('notice').textContent,status:$('responseStatus').textContent,refresh:refreshCount};
+      });
+      const reads=requests.filter(p=>p.action==='state' && p.chat===second).length;
+      heldAction.release.resolve();heldAction=null;
+      await page.waitForFunction(()=>!cancelling && !deciding);
+      if(!await page.evaluate(current=>$('notice').textContent===current.notice && $('responseStatus').textContent===current.status && refreshCount===current.refresh,current) ||
+        requests.filter(p=>p.action==='state' && p.chat===second).length!==reads)
+        throw Error('A delayed '+action+' reply changed or refreshed the newly selected chat');
+    }
+    await page.evaluate(()=>$('notice').textContent='');
+
     // A held read makes the 3+3 imports overlap across tabs sharing one draft.
     other=await context.newPage();await other.goto(origin);
     await other.waitForFunction(id=>connected && chat===id,second);
@@ -228,6 +324,24 @@ async (page, fixture) => {
       localStorage.removeItem(filesKey(chat));renderAttachments();$('notice').textContent='';
     });
 
+    // Metadata can become current only after an asynchronous file read, despite an earlier capacity check.
+    await page.evaluate(()=>{
+      const file=new File(['overflow'],'overflow.txt',{type:'text/plain'}),read=file.arrayBuffer.bind(file);
+      window.importWaiting=false;
+      file.arrayBuffer=async()=>{window.importWaiting=true;await new Promise(resolve=>window.releaseImport=resolve);return read();};
+      window.importDone=addFiles([file]);
+    });
+    await page.waitForFunction(()=>window.importWaiting);
+    await page.evaluate(()=>{
+      const files=Array.from({length:5},(_,i)=>({id:crypto.randomUUID(),name:'existing-'+i+'.txt',type:'text/plain',size:1}));
+      localStorage.setItem(filesKey(chat),JSON.stringify(files));
+    });
+    await page.evaluate(async()=>{window.releaseImport();await window.importDone;});
+    if(!await page.evaluate(async()=>draftFiles(chat).length===5 && !draftFiles(chat).some(file=>file.name==='overflow.txt') &&
+      !(await fileStore('getAll')).some(file=>file.name==='overflow.txt') && /five|\b5\b/i.test($('notice').textContent)))
+      throw Error('Metadata updated during file read exceeded the cap or leaked the rejected file');
+    await page.evaluate(()=>{localStorage.removeItem(filesKey(chat));renderAttachments();$('notice').textContent='';});
+
     // Paste and drop during a held import must explain that the files were rejected.
     await page.evaluate(()=>{
       const file=new File(['held'],'held.txt',{type:'text/plain'}),read=file.arrayBuffer.bind(file);
@@ -250,9 +364,9 @@ async (page, fixture) => {
     await page.screenshot({path:process.cwd()+'/artifacts/message-state/'+fixture.browser+'-race-busy-import.png'});
     await page.evaluate(async()=>{window.releaseImport();await window.importDone;});
     if((await page.evaluate(()=>draftFiles(chat).map(file=>file.name))).join()!=='held.txt')throw Error('Busy paste/drop silently imported rejected files');
-    return 'Race checks passed: durable offline cancellation, stale sender writes, deleted-chat isolation, cancellation during drain, cross-tab cancellation status, acknowledged cleanup failure, stale chat controls/Enter, shared import limit and busy paste/drop feedback';
+    return 'Race checks passed: durable cancellation and receipt validation, stale sender writes, deleted/unknown-chat isolation, Send here cancellation, cancellation during drain, cross-tab cancellation status, acknowledged cleanup failure, stale chat controls/Enter/action replies, shared import limit, changing import metadata and busy paste/drop feedback';
   } finally {
-    heldSend?.release.resolve();heldOpen?.release.resolve();heldState?.release.resolve();
+    heldSend?.release.resolve();heldOpen?.release.resolve();heldState?.release.resolve();heldAction?.release.resolve();
     await context.close();
   }
 }
