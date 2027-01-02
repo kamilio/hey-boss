@@ -2,9 +2,11 @@ import {Marked} from 'marked';
 
 const escapeHTML=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function decode(value) {
+  const decoder=new TextDecoder('utf-8',{fatal:true});
+  if(Uint8Array.fromBase64)return decoder.decode(Uint8Array.fromBase64(value));
   const data=atob(value),bytes=new Uint8Array(data.length);
   for(let i=0;i<data.length;i++)bytes[i]=data.charCodeAt(i);
-  return new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+  return decoder.decode(bytes);
 }
 
 // Reveal Markdown separators and notes, without a presentation runtime. Fenced examples
@@ -17,7 +19,7 @@ function slideSources(markdown) {
     if(slide.body.trim() || slide.notes.trim())slides.push(slide);
     body=[];notes=[];inNotes=false;
   }
-  for(const line of markdown.replace(/\r\n?/g,'\n').split('\n')) {
+  for(const line of markdown.split(/\r\n?|\n/)) {
     const marker=line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     if(marker) {
       if(!fence)fence=marker[1];
@@ -68,10 +70,11 @@ window.HeyBossMedia = {
       if(deck) {
         const viewport=deck.viewport;
         const button=get('presentationFit');
-        button.hidden=false;
+        if(button.hidden)button.hidden=false;
         const label=fit?'Read':'Show all';
         if(button.textContent!==label)button.textContent=label;
-        button.ariaLabel=fit?'Read slide':'Show whole slide';
+        const action=fit?'Read slide':'Show whole slide';
+        if(button.ariaLabel!==action)button.ariaLabel=action;
         viewport.classList.toggle('reading',!fit);
         const content=deck.pages[deck.index-1]?.firstElementChild;
         if(!fit && content) {
@@ -82,18 +85,22 @@ window.HeyBossMedia = {
         const w=viewport.clientWidth,h=viewport.clientHeight;
         if(!w || !h)return;
         // Reflow narrow slides before scaling so portrait screens retain readable text.
-        const images=deck.pages[deck.index-1]?.querySelectorAll("img");
+        const images=deck.images.length?content?.getElementsByTagName('img'):null;
         const portrait=images?.length===1 && images[0].naturalHeight>images[0].naturalWidth;
         const width=portrait?540:Math.round(Math.max(540,Math.min(960,540*w/h)));
         const height=portrait?960:Math.round(Math.max(540,Math.min(960,width*h/w)));
-        deck.canvas.style.width=width+'px';deck.canvas.style.height=height+'px';
-        deck.canvas.style.setProperty('--slide-media-height',height-204+'px');
+        if(deck.canvas.style.width!==width+'px')deck.canvas.style.width=width+'px';
+        if(deck.canvas.style.height!==height+'px'){
+          deck.canvas.style.height=height+'px';
+          deck.canvas.style.setProperty('--slide-media-height',height-204+'px');
+        }
         const scale=Math.min(w/width,h/height);
         deck.canvas.style.transform=`translate(-50%, -50%) scale(${Math.max(0,scale)})`;
         if(content) {
           // Measure wrapped content in both directions; wide tables can exceed the text column.
-          const overflow=Math.max(0,content.scrollWidth-content.offsetWidth);
-          const fit=Math.min(1,(height-84)/(Math.max(content.offsetHeight,content.scrollHeight) || height),content.offsetWidth/(content.scrollWidth || 1));
+          const {scrollWidth,offsetWidth}=content;
+          const overflow=Math.max(0,scrollWidth-offsetWidth);
+          const fit=Math.min(1,(height-84)/(Math.max(content.offsetHeight,content.scrollHeight) || height),offsetWidth/(scrollWidth || 1));
           content.style.transform=`translateY(-50%) scale(${fit}) translateX(${-overflow/2}px)`;
         }
         layoutCues();return;
@@ -165,8 +172,9 @@ window.HeyBossMedia = {
     let landscape,layoutFrame;
     function reflow() {
       layout();
-      if(!stage.clientWidth || !stage.clientHeight)return;
-      const wide=stage.clientWidth>stage.clientHeight;
+      const {clientWidth,clientHeight}=stage;
+      if(!clientWidth || !clientHeight)return;
+      const wide=clientWidth>clientHeight;
       if(landscape!==undefined && wide!==landscape)followCues();
       else panCues();
       landscape=wide;
@@ -177,10 +185,14 @@ window.HeyBossMedia = {
     });
     observer.observe(stage);
     function layoutCues() {
-      for(const {element,target,box} of boxes) {
+      // Read both targets before writing either overlay.
+      for(const item of boxes) {
+        const {element,target}=item;
+        if(item!==boxes[0] && boxes[0].target===target && boxes[0].element.parentElement===element.parentElement){
+          item.rect=boxes[0].rect;continue;
+        }
         const bounds=target.getBoundingClientRect(),parent=element.parentElement,parentBounds=parent.getBoundingClientRect();
-        element.hidden=!bounds.width || !bounds.height || (target.tagName==='IMG' && !target.naturalWidth);
-        if(element.hidden)continue;
+        if(!bounds.width || !bounds.height || (target.tagName==='IMG' && !target.naturalWidth)){item.rect=null;continue;}
         const scaleX=parentBounds.width/parent.offsetWidth,scaleY=parentBounds.height/parent.offsetHeight;
         let width=bounds.width/scaleX,height=bounds.height/scaleY;
         let left=(bounds.left-parentBounds.left)/scaleX-parent.clientLeft,top=(bounds.top-parentBounds.top)/scaleY-parent.clientTop;
@@ -190,7 +202,13 @@ window.HeyBossMedia = {
           const drawnWidth=target.naturalWidth*scale,drawnHeight=target.naturalHeight*scale;
           left+=(width-drawnWidth)/2;top+=(height-drawnHeight)/2;width=drawnWidth;height=drawnHeight;
         }
-        element.style.left=left+(box?.x || 0)*width+'px';element.style.top=top+(box?.y || 0)*height+'px';
+        item.rect={left,top,width,height};
+      }
+      for(const {element,box,rect} of boxes){
+        if(!rect){element.hidden=true;continue;}
+        if(element.hidden)element.hidden=false;
+        const {left,top,width,height}=rect;
+        element.style.transform=`translate(${left+(box?.x || 0)*width}px,${top+(box?.y || 0)*height}px)`;
         element.style.width=(box?.w ?? 1)*width+'px';element.style.height=(box?.h ?? 1)*height+'px';
       }
     }
@@ -199,10 +217,11 @@ window.HeyBossMedia = {
       const scroller=deck?.viewport || stage;
       if(!pendingPan.length || circuit || !active)return;
       if(deck?fit:!get('presentationLoading').hidden || !image.complete || !image.naturalWidth)return;
-      if(!scroller.clientWidth || !scroller.clientHeight)return;
+      const {clientWidth,clientHeight}=scroller;
+      if(!clientWidth || !clientHeight)return;
       const targets=boxes.filter(({name,element})=>pendingPan.includes(name) && !element.hidden);
       if(deck)for(const name of pendingPan) {
-        const element=deck.pages[deck.index-1].querySelector('.slide-'+name);
+        const element=deck.labels[name];
         if(element)targets.push({element,name});
       }
       if(!targets.length)return;
@@ -210,19 +229,18 @@ window.HeyBossMedia = {
       let left=Math.min(...bounds.map(box=>box.left)),right=Math.max(...bounds.map(box=>box.right));
       let top=Math.min(...bounds.map(box=>box.top)),bottom=Math.max(...bounds.map(box=>box.bottom));
       // Centering separated cues can leave both offscreen. Prefer the pointer on ties.
-      if(targets.length>1 && (right-left>scroller.clientWidth || bottom-top>scroller.clientHeight)) {
+      if(targets.length>1 && (right-left>clientWidth || bottom-top>clientHeight)) {
         ({left,right,top,bottom}=bounds[targets.findIndex(target=>target.name==='point')]);
       }
       const viewport=scroller.getBoundingClientRect(),x=viewport.left+scroller.clientLeft,y=viewport.top+scroller.clientTop;
       // Only new targets move the viewport. Replayed state and later layouts retain manual pan.
       // An earlier image can still shift the target after the first pan.
       if(!deck || ![...deck.pages[deck.index-1].querySelectorAll('img')].some(img=>!img.complete))pendingPan=[];
-      if(left<x+24 || right>x+scroller.clientWidth-24)scroller.scrollLeft+=(left+right)/2-x-scroller.clientWidth/2;
-      if(top<y+24 || bottom>y+scroller.clientHeight-24)scroller.scrollTop+=(top+bottom)/2-y-scroller.clientHeight/2;
+      if(left<x+24 || right>x+clientWidth-24)scroller.scrollLeft+=(left+right)/2-x-clientWidth/2;
+      if(top<y+24 || bottom>y+clientHeight-24)scroller.scrollTop+=(top+bottom)/2-y-clientHeight/2;
     }
     function renderCues() {
       const page=deck?.pages[deck.index-1];
-      for(const element of page?.querySelectorAll('.slide-highlight,.slide-point') || [])element.classList.remove('slide-highlight','slide-point');
       const previous=boxes;boxes=[];
       const marks=new Map();
       if(circuit)marks.set(circuit,{highlight:null,point:null});
@@ -230,19 +248,27 @@ window.HeyBossMedia = {
       for(const name of ['highlight','point']) {
         const box=cues[name+'Box'],ref=box?.ref || cues[name];
         const block=deck?deck.refs.get(ref):ref==='s1-e1'?(circuit?get('presentationCircuit'):image):null;
-        if(!block || (deck && block.closest('.slide-page')!==deck.pages[deck.index-1]))continue;
+        if(deck){
+          const textTarget=!box && block && page?.contains(block)?block:null;
+          if(deck.labels[name]!==textTarget){
+            deck.labels[name]?.classList.remove('slide-'+name);
+            textTarget?.classList.add('slide-'+name);
+            deck.labels[name]=textTarget;
+          }
+          if(!box || !block || !page?.contains(block))continue;
+        } else if(!block)continue;
         if(box && Number.isInteger(box.component)) {
           const instance=deck?deck.circuits.get(deck.index)?.find(preview=>block.contains(preview.element))?.instance:circuit;
           if(instance)marks.get(instance)[name]=box.component;
           continue;
         }
-        if(deck && !box){block.classList.add('slide-'+name);continue;}
         const target=block.tagName==='IMG'?block:block.querySelector('img') || (!deck && circuit && !box?block:null);
         if(!target)continue;
         if(box && !['x','y','w','h'].every(key=>Number.isFinite(box[key])))continue;
         const existing=previous.find(item=>item.name===name && item.target===target);
         if(existing){existing.box=box;boxes.push(existing);continue;}
         const element=document.createElement('span');element.className='media-cue media-'+name;element.setAttribute('aria-hidden','true');
+        element.style.left=element.style.top='0';
         (deck || circuit?block:get('presentationPaper')).append(element);boxes.push({name,element,target,box});
       }
       for(const item of previous)if(!boxes.includes(item))item.element.remove();
@@ -260,11 +286,11 @@ window.HeyBossMedia = {
         const previous=deck.pages[deck.index-1];
         observer.unobserve(previous.firstElementChild);previous.hidden=true;
       }
+      if(deck.index && !fit)deck.viewport.scrollTop=deck.viewport.scrollLeft=0;
       deck.index=index;fit=true;
-      deck.viewport.scrollTop=deck.viewport.scrollLeft=0;
       const page=deck.pages[index-1];
       page.hidden=false;
-      for(const image of page.querySelectorAll('img[data-image]')){
+      if(deck.images.length)for(const image of page.querySelectorAll('img[data-image]')){
         image.src=deck.images[image.dataset.image];
         delete image.dataset.image;
       }
@@ -286,7 +312,7 @@ window.HeyBossMedia = {
       for(const [name,value,box] of [['highlight',highlight,highlightBox],['point',point,pointBox]]) {
         if(value!==undefined || box!==undefined){cues[name]=value;cues[name+'Box']=box;}
         const before=previous[name+'Box'],after=cues[name+'Box'];
-        if(previous[name]!==cues[name] || ['ref','x','y','w','h','component'].some(key=>before?.[key]!==after?.[key])) {
+        if(previous[name]!==cues[name] || (before!==after && ['ref','x','y','w','h','component'].some(key=>before?.[key]!==after?.[key]))) {
           changed=true;
           if(!pendingPan.includes(name))pendingPan.push(name);
         }
@@ -339,36 +365,44 @@ window.HeyBossMedia = {
       }
       host.innerHTML='<div class="slide-viewport"><div class="slide-canvas"></div></div><nav class="slide-navigation" aria-label="Slide navigation"><button type="button" aria-label="Previous slide">‹</button><span role="status" aria-live="polite"></span><button type="button" aria-label="Next slide">›</button></nav>';
       const canvas=host.querySelector('.slide-canvas'),pages=[],refs=new Map(),snapshot=[];
+      let notes;
       sources.forEach((slide,i)=>{
         const page=document.createElement('section');page.className='slide-page';page.hidden=true;
         page.setAttribute('aria-label',`Slide ${i+1} of ${sources.length}`);
+        const imageStart=images.length,embedStart=embeds.length;
         const content=document.createElement('div');content.className='slide-content';content.innerHTML=markdown.parse(slide.body);page.append(content);
         // Cue overlays become siblings of the image after layout.
-        for(const img of content.querySelectorAll(":is(p,li,blockquote) > img:only-child"))img.classList.add("slide-image");
-        const blocks=[...content.children].flatMap(element=>element.matches('ul,ol')?[...element.children]:[element]);
+        const hasImages=images.length!==imageStart;
+        if(hasImages)for(const img of content.querySelectorAll(":is(p,li,blockquote) > img:only-child"))img.classList.add("slide-image");
+        const blocks=[];
+        for(const element of content.children){
+          if(element.matches('ul,ol'))for(const item of element.children)blocks.push(item);
+          else blocks.push(element);
+        }
         snapshot.push(`Slide ${i+1} of ${sources.length}`);
         let count=0;
         for(const element of blocks) {
           if(element.matches('hr'))continue;
           const ref=`s${i+1}-e${++count}`;element.dataset.slideRef=ref;refs.set(ref,element);
           let copy=element;
-          if(element.querySelector('img,.slide-circuit')){
+          if(element.firstElementChild && (hasImages || embeds.length!==embedStart) && element.querySelector('img,.slide-circuit')){
             copy=element.cloneNode(true);
             for(const image of copy.querySelectorAll('img'))image.replaceWith(document.createTextNode(image.alt || 'Image'));
             for(const circuit of copy.querySelectorAll('.slide-circuit'))circuit.replaceWith(document.createTextNode(circuit.ariaLabel));
           }
-          const text=copy.textContent.trim().replace(/\s+/g,' ');
+          const text=copy.textContent.trim().replace(/\s{2,}|[^\S ]/g,' ');
           snapshot.push(`[${ref}] ${text}`);
         }
         if(slide.notes.trim()) {
-          const notes=document.createElement('template');notes.innerHTML=markdown.parse(slide.notes);
+          notes??=document.createElement('template');notes.innerHTML=markdown.parse(slide.notes);
           for(const image of notes.content.querySelectorAll('img'))image.replaceWith(document.createTextNode(image.alt || 'Image'));
           for(const circuit of notes.content.querySelectorAll('.slide-circuit'))circuit.replaceWith(document.createTextNode(circuit.ariaLabel));
           snapshot.push('Notes: '+notes.content.textContent.trim());
         }
         snapshot.push('');canvas.append(page);pages.push(page);
       });
-      const current={host,viewport:host.querySelector(".slide-viewport"),canvas,pages,refs,images,circuits:new Map(),index:0,previous:host.querySelector('button'),next:host.querySelector('button:last-child'),position:host.querySelector('[role=status]')};
+      sources.length=0;
+      const current={host,viewport:host.querySelector(".slide-viewport"),canvas,pages,refs,images,labels:{},circuits:new Map(),index:0,previous:host.querySelector('button'),next:host.querySelector('button:last-child'),position:host.querySelector('[role=status]')};
       deck=current;source=encoded;image.hidden=true;get('presentationPaper').hidden=true;
       stage.classList.add('has-slides');stage.ariaLabel='Slides';stage.append(host);
       for(const image of host.querySelectorAll('img'))image.onload=image.onerror=()=>{
@@ -432,9 +466,12 @@ window.HeyBossMedia = {
           clear();visual=next;fit=next.kind==='Image';zoom=1;
           stage.scrollTop=stage.scrollLeft=0;
         }
-        get('presentationTitle').textContent=get('presentationTitle').title=next.title || (next.kind==='Slides'?'Slides':'Diagram');
-        get('presentationKind').textContent=next.kind==='Slides'?'SLIDES':next.kind==='Image'?'IMAGE':(next.kind || 'Media').toUpperCase()+' / DIAGRAM';
-        image.alt=next.title || 'Diagram';
+        const title=get('presentationTitle'),kind=get('presentationKind');
+        const label=next.title || (next.kind==='Slides'?'Slides':'Diagram');
+        const type=next.kind==='Slides'?'SLIDES':next.kind==='Image'?'IMAGE':(next.kind || 'Media').toUpperCase()+' / DIAGRAM';
+        if(title.title!==label)title.textContent=title.title=label;
+        if(kind.textContent!==type)kind.textContent=type;
+        if(image.alt!==(next.title || 'Diagram'))image.alt=next.title || 'Diagram';
         if(!data){get('presentationLoading').hidden=false;return;}
         get('presentationRetry').hidden=true;
         if(data.error){failed();return;}

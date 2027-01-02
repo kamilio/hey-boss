@@ -217,6 +217,15 @@ const server=http.createServer((req,res)=>{
         await page.evaluate(()=>media.cue({point:'s2-e2'}));
         assert.deepEqual(await page.evaluate(()=>changes),[3,1]);
         assert.equal(await page.evaluate(async slides=>{await media.show({kind:'Slides',id:'deck',title:'Shared slides'},{slides});return document.querySelector('.slide-navigation [role=status]').textContent;},encode(payload)),'2 / 3');
+        assert.equal(await page.evaluate(()=>{
+          media.cue({highlight:'s2-e1'});
+          const heading=document.querySelector('.slide-highlight');
+          const observer=new MutationObserver(()=>{});
+          observer.observe(heading,{attributes:true,attributeFilter:['class']});
+          media.cue({point:'s2-e1'});media.cue({point:'s2-e2'});
+          const changes=observer.takeRecords().length;observer.disconnect();
+          return changes;
+        }),2,'Only the moving point should change classes on the heading');
         const region={ref:'s2-e2',x:.1,y:.2,w:.3,h:.4};
         await page.evaluate(box=>media.cue({clear:true,highlight:'node-a',point:'node-b',highlightBox:box,pointBox:{...box,x:.6}}),region);
         assert.equal(await page.locator('.slide-highlight,.slide-point').count(),0,'Image regions must replace block cues');

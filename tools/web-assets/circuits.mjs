@@ -20,17 +20,19 @@ const observer=new IntersectionObserver(entries=>{
   for(const entry of entries){const preview=previews.get(entry.target);if(preview){preview.visible=entry.isIntersecting;preview.update();}}
 });
 const cleanup=new MutationObserver(records=>{
-  if(!records.some(record=>record.removedNodes.length))return;
+  if(!records.some(record=>{for(const node of record.removedNodes)if(node.nodeType===Node.ELEMENT_NODE)return true;}))return;
   for(const [root,preview] of previews)if(!root.isConnected)preview.dispose();
 });
-document.addEventListener('visibilitychange',()=>{for(const preview of previews.values())preview.update();});
+document.addEventListener('visibilitychange',()=>{for(const preview of previews.values())if(preview.visible)preview.update();});
 dark.addEventListener('change',()=>{for(const preview of previews.values())preview.render();});
 
 function mount(root,source,options){
   const drawing=options ? createDrawingStyle(options) : defaultStyle;
   const gallery=drawing.fontFamily?.split(',').some(name=>name.trim().toLowerCase()==='gallery ink');
   if(gallery && ![...document.fonts].some(face=>(face.family==='Gallery Ink'||face.family==='"Gallery Ink"') && face.status!=='error')){
-    const face=new FontFace('Gallery Ink',Uint8Array.from(atob(galleryInkWoff2),c=>c.charCodeAt(0)));
+    const data=atob(galleryInkWoff2),bytes=new Uint8Array(data.length);
+    for(let i=0;i<data.length;i++)bytes[i]=data.charCodeAt(i);
+    const face=new FontFace('Gallery Ink',bytes);
     document.fonts.add(face);
     face.load().catch(()=>document.fonts.delete(face));
   }
@@ -61,7 +63,7 @@ function mount(root,source,options){
     if(initial)return;
     stage.scrollLeft=scale ? 12+x*svg.clientWidth-stage.clientWidth/2 : 0;
     stage.scrollTop=scale ? 12+y*svg.clientHeight-stage.clientHeight/2 : 0;
-    drawMarks();
+    if(highlight!==null||point!==null)drawMarks();
   }
   let highlight=null,point=null;
   function drawMarks(){
@@ -70,13 +72,13 @@ function mount(root,source,options){
     const boxes=new Map();
     for(const [kind,component] of [['highlight',highlight],['point',point]]){
       if(!Number.isInteger(component))continue;
-      const target=stage.querySelector(`[data-element="${component}"]`);
-      if(!target)continue;
-      if(!boxes.has(target)){
+      if(!boxes.has(component)){
+        const target=stage.querySelector(`[data-element="${component}"]`);
+        if(!target)continue;
         const matrix=target.getScreenCTM();
-        boxes.set(target,{bounds:target.getBBox(),scale:Math.hypot(matrix.a,matrix.b) || 1});
+        boxes.set(component,{target,bounds:target.getBBox(),scale:Math.hypot(matrix.a,matrix.b) || 1});
       }
-      const {bounds:{x,y,width,height},scale}=boxes.get(target);
+      const {target,bounds:{x,y,width,height},scale}=boxes.get(component);
       const mark=document.createElementNS('http://www.w3.org/2000/svg',kind==='highlight'?'rect':'circle');
       mark.setAttribute('data-circuit-mark',kind);mark.setAttribute('aria-hidden','true');
       if(kind==='highlight'){
@@ -96,7 +98,7 @@ function mount(root,source,options){
     render(){
       circuit?.dispose();circuit=null;stage.replaceChildren();
       try{
-        if(new TextEncoder().encode(source).length>1024*1024)throw Error('Circuit exceeds the size limit.');
+        if(source.length*3>1024*1024 && new TextEncoder().encode(source).length>1024*1024)throw Error('Circuit exceeds the size limit.');
         circuit=mountCircuit(stage,source,{theme:dark.matches?'dark':'light',paused:true,drawingStyle});
         if(zoom===undefined){
           const svg=stage.querySelector('svg[role=img]');
@@ -107,14 +109,14 @@ function mount(root,source,options){
           }
           setZoom(12/smallest);
         }
-        shadow.querySelector('[role=alert]').textContent='';play.disabled=false;preview.update();drawMarks();
+        shadow.querySelector('[role=alert]').textContent='';play.disabled=false;preview.update();if(highlight!==null||point!==null)drawMarks();
       }catch(error){
         stage.replaceChildren();shadow.querySelector('[role=alert]').textContent=error.message;
         shadow.querySelector('details').open=true;play.disabled=true;
       }
     },
     mark(value){
-      if(disposed || (point===null && highlight===null && value.point===null && value.highlight===null))return;
+      if(disposed || (point===value.point && highlight===value.highlight))return;
       const changed=Number.isInteger(value.point)&&value.point!==point?'point':Number.isInteger(value.highlight)&&value.highlight!==highlight?'highlight':null;
       highlight=value.highlight;point=value.point;
       drawMarks();
@@ -130,7 +132,7 @@ function mount(root,source,options){
       label:[element.querySelector('title')?.textContent.split(':')[0] || element.dataset.kind,...Array.from(element.querySelectorAll('text'),text=>text.textContent)].filter(Boolean).join(' · '),
     }));},
     setActive(value){active=value;preview.update();},
-    dispose(){if(disposed)return;disposed=true;marks.disconnect();size.disconnect();observer.unobserve(root);circuit?.dispose();previews.delete(root);if(!previews.size)cleanup.disconnect();},
+    dispose(){if(disposed)return;disposed=true;marks.disconnect();size.disconnect();observer.unobserve(root);circuit?.dispose();circuit=null;previews.delete(root);if(!previews.size)cleanup.disconnect();},
   };
   play.onclick=()=>{paused=!paused;play.textContent=paused?'Play':'Pause';preview.update();};
   shadow.querySelector('[data-size]').onclick=()=>setZoom(1);

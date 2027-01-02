@@ -130,6 +130,9 @@ async (page,fixture={})=>{
     await check(()=>!$('spokenCaption').hasAttribute('data-reading'),'Pause should hide the native caption');
     paused=false;word={location:16,length:5};spoken=21;await page.evaluate(()=>refresh());
     await check(()=>$('spokenText').querySelector('mark').textContent==='queue' && $('spokenCaption').hasAttribute('data-reading'),'Resumed or rewound speech lost its place');
+    messages[1].html='<p>Inserted before speech.</p>'+messages[1].html.replace('queue','qu<em>eu</em>e');
+    revision++;await page.evaluate(()=>refresh());
+    await check(()=>[...$('liveReply').querySelectorAll('mark[data-spoken]')].map(mark=>mark.textContent).join('')==='queue','Changed reply must refresh the passage offset across inline markup');
     messages[1].html+='<p>New tokens keep streaming while the earlier sentence is read.</p>';revision++;
     await page.evaluate(()=>refresh());
     await page.locator('#liveReply').getByText('New tokens keep streaming while the earlier sentence is read.').waitFor();

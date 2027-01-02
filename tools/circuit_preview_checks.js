@@ -146,9 +146,11 @@ const server=http.createServer((req,res)=>{
         const component=panPreview.targets().at(-1).component;
         panPreview.mark({highlight:component,point:null});
         const moved=stage.scrollLeft>0&&stage.scrollTop>0;
+        const mark=stage.querySelector('[data-circuit-mark]');
         stage.scrollLeft=0;stage.scrollTop=0;panPreview.mark({highlight:component,point:null});
-        return {moved,repeated:stage.scrollLeft===0&&stage.scrollTop===0};
+        return {moved,reused:!!mark && mark===stage.querySelector('[data-circuit-mark]'),repeated:stage.scrollLeft===0&&stage.scrollTop===0};
       });
+      assert(panResult.reused,'Replaying a component cue retains its marker');
       assert(panResult.moved,'Changed offscreen highlight pans both axes');assert(panResult.repeated,'Repeated mark preserves manual pan');
       await page.waitForTimeout(180);
       assert(await pan.locator('.stage').evaluate(stage=>stage.scrollLeft===0&&stage.scrollTop===0),'Animation preserves manual pan');

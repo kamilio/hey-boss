@@ -67,7 +67,7 @@ function fileURL(bytes, type) {
 }
 async function showFile(file, source) {
   if(/\.(falstad|circuit)$/i.test(file.name)) {
-    await import('/circuits.js');
+    if(!window.HeyBossCircuits)await import('/circuits.js');
     const text=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(source.split(',')[1]),c=>c.charCodeAt(0)));
     const dialog=document.createElement('dialog'),close=document.createElement('button'),host=document.createElement('div');
     dialog.style.width='min(900px, 92vw)';dialog.setAttribute('aria-label',file.name);
@@ -479,6 +479,18 @@ function renderVoice(s,previous) {
     }
   }
 }
+function reconcileRows(container,nodes) {
+  let next=container.firstElementChild;
+  for(const node of nodes){
+    if(node===next)next=next.nextElementSibling;
+    else container.insertBefore(node,next);
+  }
+  while(next){
+    const old=next;
+    next=old.nextElementSibling;
+    old.remove();
+  }
+}
 function renderState(s,cached=false) {
   cachedView=cached;
   if(cached)s={...s,queuedSend:false,canSend:false,canCancel:false,canPause:false,canSelectModel:false,queuePaused:false,approval:null,paused:false,muted:false,tools:s.tools.map(tool=>tool.state==='Running'?{...tool,state:'Last seen running'}:tool),voice:{phase:'thinking',message:'Refreshing conversation…'}};
@@ -538,11 +550,11 @@ function renderState(s,cached=false) {
     const inserts = at => {
       for (const [i,tool] of tools.get(at)?.entries() || []) {
         const row=rowFor('tool:'+(tool.id || at+':'+i),'details');
-        row.className='tool';
+        if(row.className!=='tool')row.className='tool';
         if (!row.firstChild) row.append(document.createElement('summary'),document.createElement('pre'));
         text(row.firstChild,tool.label+' · '+tool.state);
         if(row.dataset.state!==tool.state || tool.detail!==undefined)toolDetails(row,tool,chat);
-        row.dataset.state=tool.state;
+        if(row.dataset.state!==tool.state)row.dataset.state=tool.state;
       }
       for (const visual of visuals.get(at) || []) {
         const card=rowFor('image:'+visual.id,'figure');
@@ -562,7 +574,8 @@ function renderState(s,cached=false) {
             if(presentationMedia===card)void displayPresentationSlides(card);return;
           }
           if(r.falstad!=null){
-            await import('/circuits.js');if(!card.isConnected)return;
+            if(!window.HeyBossCircuits)await import('/circuits.js');
+            if(!card.isConnected)return;
             const host=document.createElement('div');b.replaceWith(host);
             window.HeyBossCircuits.mount(host,r.falstad,card.visual.drawingStyle);card.circuitSource=r.falstad;delete card.loadImage;
             if(presentationMedia===card)displayPresentationCircuit(card);return;
@@ -586,7 +599,7 @@ function renderState(s,cached=false) {
     inserts(s.start);
     for (const [i,msg] of s.messages.entries()) {
       const row = rowFor(s.start+i,'article');
-      const fileKey=JSON.stringify(msg.files || []);
+      const fileKey=msg.files?.length?JSON.stringify(msg.files):'[]';
       if (row.speaker!==msg.speaker || row.content!==(msg.html ?? msg.text) || row.fileKey!==fileKey) {
         row.fileKey=fileKey;
         row.speaker=msg.speaker; row.content=msg.html ?? msg.text;
@@ -614,11 +627,11 @@ function renderState(s,cached=false) {
       inserts(s.start+i+1);
     }
     if(previous?.chat!==s.chat)list.replaceChildren(...nodes);
-    else {
-      for (const [i,node] of nodes.entries()) if (list.children[i]!==node) list.insertBefore(node,list.children[i] || null);
-      while (list.children.length>nodes.length) list.lastElementChild.remove();
+    else reconcileRows(list,nodes);
+    if(list.querySelector('code.language-falstad, code.language-circuit')){
+      if(window.HeyBossCircuits)window.HeyBossCircuits.mountMarkdown(list);
+      else void import('/circuits.js').then(()=>window.HeyBossCircuits.mountMarkdown(list)).catch(notice);
     }
-    if(list.querySelector('code.language-falstad, code.language-circuit'))void import('/circuits.js').then(()=>window.HeyBossCircuits.mountMarkdown(list)).catch(notice);
     rendered = s.revision;
     if(cached)timeline.scrollTop=chatCache.get(chat).scroll;
     else if (before!=null) { if (entering) timeline.scrollTop=0; }
@@ -1142,7 +1155,8 @@ function layoutSpokenCaption() {
   const mark=$('spokenText').querySelector('mark');
   if(!mark || $('presentation').hidden)return;
   const line=$('spokenLine');
-  line.scrollTop+=mark.getBoundingClientRect().top-line.getBoundingClientRect().top;
+  const delta=mark.getBoundingClientRect().top-line.getBoundingClientRect().top;
+  if(delta)line.scrollTop+=delta;
 }
 new ResizeObserver(()=>{layoutSpokenCaption();}).observe($('presentationContent'));
 function updatePresentation(s) {
@@ -1183,15 +1197,18 @@ function updatePresentation(s) {
   const start=word.location, stop=s.word?start+word.length:end;
   $('spokenCaption').toggleAttribute('data-reading',!!passage && stop>start && !s.paused && s.voice.phase==='speaking');
   if(presentationWord.passage===passage && presentationWord.start===start && presentationWord.stop===stop)return;
-  presentationWord={passage,start,stop};
+  const offset=passage===presentationWord.passage?presentationWord.offset:passage?reply.textContent.indexOf(passage):-1;
+  presentationWord={passage,start,stop,offset};
   const line=$('spokenText');line.replaceChildren();
   if(passage && start>=0 && stop>start && stop<=passage.length) {
     const mark=document.createElement('mark');mark.textContent=passage.slice(start,stop);
     line.append(passage.slice(0,start),mark,passage.slice(stop));layoutSpokenCaption();
   }
-  for(const mark of reply.querySelectorAll('mark[data-spoken]'))mark.replaceWith(document.createTextNode(mark.textContent));
-  reply.normalize();
-  const offset=passage?reply.textContent.indexOf(passage):-1;
+  for(const mark of reply.querySelectorAll('mark[data-spoken]')){
+    const parent=mark.parentNode;
+    mark.replaceWith(document.createTextNode(mark.textContent));
+    parent.normalize();
+  }
   if(offset<0 || stop<=start)return;
   const walker=document.createTreeWalker(reply,NodeFilter.SHOW_TEXT), nodes=[];
   let at=0;
@@ -1327,10 +1344,12 @@ async function list(reset=false) {
   const existing=new Map(Array.from(container.children,el=>[el.dataset.chat,el]));
   const nodes=reset ? [] : Array.from(container.children),seen=new Set(nodes);
   for (const c of data.chats) {
-    const b=existing.get(c.id) || document.createElement('button'); text(b,c.title); b.title=c.title; b.dataset.chat=c.id;
-    b.removeAttribute('data-active'); b.removeAttribute('aria-current');
-    if(c.phase && c.phase!=='idle'){b.dataset.active='';b.title=c.title+' · '+c.phase;}
-    if (c.id===chat) b.setAttribute('aria-current','true');
+    const b=existing.get(c.id) || document.createElement('button'); text(b,c.title); if(b.dataset.chat!==c.id)b.dataset.chat=c.id;
+    const active=!!c.phase && c.phase!=='idle';
+    b.toggleAttribute('data-active',active);
+    const title=active?c.title+' · '+c.phase:c.title;
+    if(b.title!==title)b.title=title;
+    if(c.id===chat)b.setAttribute('aria-current','true');else b.removeAttribute('aria-current');
     b.onclick=async()=>{
       if(!wide.matches) $('chats').close();
       if (c.id===chat) return;
@@ -1338,8 +1357,7 @@ async function list(reset=false) {
     };
     if(!seen.has(b)){seen.add(b);nodes.push(b);}
   }
-  for(const [i,node] of nodes.entries())if(container.children[i]!==node)container.insertBefore(node,container.children[i] || null);
-  while(container.children.length>nodes.length)container.lastElementChild.remove();
+  reconcileRows(container,nodes);
   if(position)container.scrollTop=position;
   text($('chatStatus'),$('list').children.length ? '' : 'No saved chats yet.');
   $('more').hidden=!after;
