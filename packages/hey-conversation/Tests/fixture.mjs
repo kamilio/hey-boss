@@ -48,6 +48,8 @@ const attachmentData=readFileSync(resolve(root,'Tests/attachment.md'));
 const attachmentFile={id:'77777777-7777-4777-8777-777777777777',name:'Conversation notes.txt',type:'text/plain',size:attachmentData.length};
 let attachmentWrongMetadata=false, attachmentWrongByteCount=false;
 const attachmentRequests=[];
+const uploads=new Map(), uploadRequests=[];
+let loseUploadReply=false;
 const pendingActions=[], actionRequests=[];
 const idleResponses=[];
 let peerConfig, bridge;
@@ -82,9 +84,9 @@ createInterface({input:peer.stdout}).once('line',async line=>{
   await startBridge();
   console.log('Fixture ready: native HTTPS + real WireGuard over WSS.');
 });
-function deliver(chat,text,id){
+function deliver(chat,text,id,files){
   delivered.add(id);
-  chat.messages.push({speaker:'You',text,phoneID:id},{speaker:'Hey Boss',text:'Start with the proposal while you have a clear hour.\n\n- Finish the proposal\n- Review the conversation flow\n- Leave the evening open'});revision++;
+  chat.messages.push({speaker:'You',text,phoneID:id,files},{speaker:'Hey Boss',text:'Start with the proposal while you have a clear hour.\n\n- Finish the proposal\n- Review the conversation flow\n- Leave the evening open'});revision++;
 }
 async function handler(req,res) {
   if(localDown&&req.socket.localPort===8443){req.socket.destroy();return;}
@@ -123,6 +125,8 @@ async function handler(req,res) {
     if(input.endVoice)session=null;
     if(input.reset){approval=null;approvalDecisions.length=0;}
     if(input.reset){attachmentWrongMetadata=false;attachmentWrongByteCount=false;attachmentRequests.length=0;}
+    if(input.reset){uploads.clear();uploadRequests.length=0;loseUploadReply=false;}
+    if('loseUploadReply'in input)loseUploadReply=input.loseUploadReply;
     if('attachmentWrongMetadata'in input)attachmentWrongMetadata=input.attachmentWrongMetadata;
     if('attachmentWrongByteCount'in input)attachmentWrongByteCount=input.attachmentWrongByteCount;
     if('longApproval'in input){approval=input.longApproval?{id:crypto.randomUUID(),text:readFileSync(resolve(root,'Tests/approval.md'),'utf8')}:null;revision++;}
@@ -185,7 +189,7 @@ async function handler(req,res) {
     if(input.appendStreamingTableSelection){chats.get(selected).messages[0].text=readFileSync(resolve(root,'Tests/streaming-table-selection.md'),'utf8');revision++;}
     if(input.attachmentContent){chats.get(selected).messages=[{speaker:'You',text:'',files:[attachmentFile]}];revision++;}
     if(input.queuedAttachment){chats.get(selected).messages=[];chats.get(selected).queue=[{id:'88888888-8888-4888-8888-888888888888',text:'',files:[attachmentFile]}];revision++;}
-    return json({playbackOnly,spokenSends,finishes,firstInput:inputPackets.values().next().value?.toString('base64'),startRequests,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
+    return json({playbackOnly,spokenSends,finishes,firstInput:inputPackets.values().next().value?.toString('base64'),startRequests,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,uploadRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if((req.url==='/test-profile' && req.socket.localPort===4787) || req.url==='/enroll') {
@@ -255,21 +259,34 @@ async function handler(req,res) {
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);
     }
+    case 'upload': {
+      const file=p.file, data=Buffer.from(p.data||'', 'base64'), key=p.chat+'/'+file?.id;
+      uploadRequests.push({chat:p.chat,id:file?.id});
+      if(!file||!file.size||file.size>5*1024*1024||file.size!==data.length)return json({status:'error',error:'Invalid attachment.'});
+      const previous=uploads.get(key);
+      if(previous&&(['id','name','type','size'].some(key=>previous.file[key]!==file[key])||!previous.data.equals(data)))return json({status:'error',error:'Attachment ID reused with different contents.'});
+      uploads.set(key,{file,data});
+      if(loseUploadReply){loseUploadReply=false;offline=true;res.destroy();return;}
+      return reply({file});
+    }
     case 'attachment': {
       attachmentRequests.push({chat:p.chat,media:p.media});
       const file=chat.messages.flatMap(message=>message.files||[]).find(file=>file.id===p.media);
       if(p.chat!==chat.id||!file)return json({status:'error',error:'Attachment not found.'});
+      const data=uploads.get(p.chat+'/'+file.id)?.data||attachmentData;
       return reply({file:attachmentWrongMetadata?{...file,name:'Different notes.txt'}:file,
-        data:(attachmentWrongByteCount?attachmentData.subarray(1):attachmentData).toString('base64')});
+        data:(attachmentWrongByteCount?data.subarray(1):data).toString('base64')});
     }
     case 'send':
       if(!receipts.has(p.message)){spokenSends.push({message:p.message,speakReply:p.speakReply===true,session:p.session});if(playbackOnly&&p.speakReply===true&&p.session===session)speechReady=true;}
 
       sendAttempts++;
+      if((p.files||[]).some(id=>!uploads.has(p.chat+'/'+id)))return json({status:'error',error:'Attachment not found.'});
       if(!receipts.has(p.message)){
         receipts.set(p.message,p.chat);
-        if(holdQueue){chat.queue??=[];chat.queue.push({id:p.message,text:p.text});revision++;}
-        else deliver(chat,p.text,p.message);
+        const files=(p.files||[]).map(id=>uploads.get(p.chat+'/'+id).file);
+        if(holdQueue){chat.queue??=[];chat.queue.push({id:p.message,text:p.text,files});revision++;}
+        else deliver(chat,p.text,p.message,files);
       }
       if(lostQueued){lostQueued=false;offline=true;res.destroy();return;}
       if(delayedSend)await new Promise(resolve=>setTimeout(resolve,300));
@@ -282,7 +299,7 @@ async function handler(req,res) {
       return reply({chat:chat.id,cancelled:!delivered.has(p.message)});
     case 'resume_queue':
       resumeRequests.push({chat:p.chat});queuePaused=false;holdQueue=false;
-      for(const item of chat.queue||[])deliver(chat,item.text,item.id);chat.queue=[];revision++;
+      for(const item of chat.queue||[])deliver(chat,item.text,item.id,item.files);chat.queue=[];revision++;
       return reply({chat:chat.id});
     case 'new':
       selected=p.message||crypto.randomUUID();

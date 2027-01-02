@@ -293,7 +293,7 @@ final class Transport {
         local = connection.localOrigin != nil
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil; config.timeoutIntervalForRequest = 6
-        config.timeoutIntervalForResource = 20
+        config.timeoutIntervalForResource = 30
         session = URLSession(configuration: config, delegate: NoRedirects(caCertificate: connection.remote?.ca_certificate), delegateQueue: nil)
         pathMonitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in self?.networkChanged(path) }
@@ -383,7 +383,7 @@ final class Transport {
         guard !closed else { throw CancellationError() }
         if local || connection.remote == nil {
             do {
-                response = try await direct("/api", body: body, timeout: fields["action"] as? String == "exchange" ? 1.5 : 6)
+                response = try await direct("/api", body: body, timeout: fields["action"] as? String == "exchange" ? 1.5 : fields["action"] as? String == "upload" ? 30 : 6)
                 route = local ? "Wi-Fi" : "Private tunnel"
             }
             catch {
@@ -400,7 +400,8 @@ final class Transport {
                 if local, remoteRequests == 0, tunnel === active { active.close(); tunnel = nil }
             }
             do {
-                response = try await active.request(body: body, cancelled: { fields["action"] as? String == "exchange" && self.local })
+                response = try await active.request(body: body, timeout: fields["action"] as? String == "upload" ? 30 : 15,
+                    cancelled: { fields["action"] as? String == "exchange" && self.local })
                 route = local ? "Wi-Fi" : "Private tunnel"
             }
             catch {

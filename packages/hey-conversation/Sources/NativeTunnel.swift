@@ -156,10 +156,10 @@ final class NativeTunnel {
         guard let core, Date() < deadline else { throw ConversationError("The private tunnel could not reach your Mac.", retryable: true) }
         return core
     }
-    func request(body: Data, cancelled: () -> Bool = { false }) async throws -> (Int, Data) {
+    func request(body: Data, timeout: TimeInterval = 15, cancelled: () -> Bool = { false }) async throws -> (Int, Data) {
         diagnostics.record(.request_start)
         do {
-            let response = try await performRequest(body: body, cancelled: cancelled)
+            let response = try await performRequest(body: body, timeout: timeout, cancelled: cancelled)
             diagnostics.record(.request_complete, status: response.0)
             return response
         } catch {
@@ -167,8 +167,8 @@ final class NativeTunnel {
             throw error
         }
     }
-    private func performRequest(body: Data, cancelled: () -> Bool) async throws -> (Int, Data) {
-        let deadline = Date().addingTimeInterval(15)
+    private func performRequest(body: Data, timeout: TimeInterval, cancelled: () -> Bool) async throws -> (Int, Data) {
+        let deadline = Date().addingTimeInterval(timeout)
         while !hc_ready(try active(until: deadline, cancelled: cancelled)) { try await Task.sleep(for: .milliseconds(10)) }
         diagnostics.record(.wireguard_ready)
         let core = try active(until: deadline, cancelled: cancelled)
