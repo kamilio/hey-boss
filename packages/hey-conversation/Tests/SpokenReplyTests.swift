@@ -69,9 +69,15 @@ final class SpokenReplyTests: XCTestCase {
         let sends = try XCTUnwrap(status["spokenSends"] as? [[String: Any]])
         XCTAssertEqual(sends.count, 1); XCTAssertEqual(sends.first?["speakReply"] as? Bool, true)
         let first = status["session"] as? String
+        let playbackDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !store.audioPlaying, ContinuousClock.now < playbackDeadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.audioPlaying, "Buffered speech must defer VoiceOver announcements.")
         store.replyRouteChanged(disconnected: true)
-        XCTAssertFalse(store.replyOn); XCTAssertFalse(store.audioPlaying)
+        XCTAssertFalse(store.replyOn)
         await store.refresh()
+        let stopDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while store.audioPlaying, ContinuousClock.now < stopDeadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(store.audioPlaying, "Release deferred announcements after the audio engine stops.")
         status = try await fixture()
         XCTAssertTrue(status["session"] is NSNull)
         XCTAssertEqual((status["startRequests"] as? [Any])?.count, 1)
