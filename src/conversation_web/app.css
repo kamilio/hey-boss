@@ -106,10 +106,7 @@ footer:has(#draft:focus-visible) { box-shadow: 0 0 0 1px color-mix(in srgb, var(
 .icons { position: absolute; width: 0; height: 0; overflow: hidden }
 .sr-only, #voice-label { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
 #composer .icon-button { width: 44px; min-width: 44px; height: 44px; padding: 11px }
-.controls .icon-button svg, #statusBadge svg { width: 20px; height: 20px }
-#statusBadge { color: var(--muted); display: flex; align-items: center; gap: 5px; padding-inline: 4px }
-#statusBadge[data-alert] { color: var(--danger) }
-body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])[data-idle] { display: none }
+.controls .icon-button svg { width: 20px; height: 20px }
 .controls button, .bar button, #pairForm button, #approval button, #earlier, #latest, #more { min-height: 44px }
 .controls .button { padding-inline: 9px }
 #talk { padding: 0; color: var(--accent); background: transparent; border-radius: 8px }
@@ -150,8 +147,6 @@ body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])
 @keyframes dictation-breathe { from { opacity: .55 } to { opacity: 1 } }
 @keyframes dictation-spin { to { transform: rotate(360deg) } }
 .controls:has(#talk[data-phase=disconnected]) :is(#mute, #pause, #interrupt) { display: none }
-.controls:has(#statusBadge[data-alert]) #speakReplies { margin-right: 0 }
-#statusBadge[data-alert] { margin-right: auto }
 #notice, #caption { margin: 5px 0; max-height: 17dvh; overflow: auto; font-size: 14px }
 #caption b { color: var(--text) }
 #transcript { margin: 0 0 10px; padding-inline-start: 10px; border-inline-start: 2px solid var(--accent); font-size: 15px; line-height: 1.4; max-height: min(4.2em, 14dvh); overflow-y: auto; overflow-wrap: anywhere }
@@ -256,8 +251,7 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 }
 
 #connection, .queued small { color: var(--muted); font-size: 12px; line-height: 1.4 }
-#connectionStatus:not([hidden]) { display: flex; align-items: center; gap: 12px }
-#connectionStatus p { flex: 1; margin: 0 }
+#connectionStatus p { margin: 0 0 8px }
 #retryConnection { min-height: 44px; font-size: 12px; color: var(--accent) }
 #connection:empty { display: none }
 .queued small { display: block; margin-top: 6px; white-space: normal }

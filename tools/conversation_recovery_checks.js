@@ -102,10 +102,13 @@ async page => {
   if(await field.inputValue()!==multiline) throw Error('Paste or Shift+Return lost a line break');
   await field.press('Enter'); await page.waitForFunction(()=>!document.querySelector('#draft').value && !document.querySelector('#outbox').children.length);
   if(messages.get(chat).at(-1).text!==multiline || sends!==3) throw Error('Return did not send the multiline message once: '+JSON.stringify({sends,last:messages.get(chat).at(-1),expected:multiline}));
-  failed=true; await notify(); await page.locator('#connection').getByText('Offline',{exact:false}).waitFor();
+  failed=true; await notify(); await page.waitForFunction(()=>connected===false);
+  if(await page.locator('#connectionStatus').isVisible() || await page.locator('#statusBadge').isVisible() || await notice.textContent())
+    throw Error('Routine reconnect added composer status clutter');
   await field.fill('Offline draft.');
-  failed=false; await page.evaluate(()=>dispatchEvent(new Event('online')));
-  await page.locator('#connection').waitFor({state:'hidden',timeout:6000});
+  failed=false;
+  await page.evaluate(()=>{dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));});
+  await page.waitForFunction(()=>connected,{},{timeout:1000});
   if(await field.inputValue()!=='Offline draft.') throw Error('Reconnect discarded the draft');
   // A live region should announce a change, not every duplicate notification.
   await page.evaluate(()=>{

@@ -446,8 +446,8 @@ async (page,fixture={}) => {
     window.handoffContext=voice.ctx; window.handoffMic=testMic;
     return {id:voice.id,played:voice.played,received:voice.received};
   });
-  await page.getByText('Disconnected',{exact:true}).waitFor();
-  if(!await page.evaluate(()=>$('statusBadge').checkVisibility() && $('statusBadge').querySelector('use').getAttribute('href')==='#i-offline'))throw Error('Disconnected capture lost its offline indicator');
+  await page.waitForFunction(()=>voice.disconnected);
+  if(await page.locator('#connectionStatus').isVisible() || await page.locator('#statusBadge').isVisible())throw Error('Buffered voice outage added routine composer status');
   await page.waitForTimeout(7000);
   if(!await page.evaluate(saved=>voice?.id===saved.id && voice.played===saved.received && voice.received===saved.received && !voice.nodes.size && voice.input.length>60 && !voice.muted && testMic.enabled && voice.ctx===handoffContext && testMic===handoffMic,frozen) || requests.includes('stop'))
     throw Error('Wi-Fi loss cut buffered playback, discarded the session, or stopped buffering capture');
@@ -475,7 +475,7 @@ async (page,fixture={}) => {
   await page.waitForFunction(()=>voice?.blocks.length>=12 && voice.blocks.slice(1).every(b=>!b.frames));
   const backlog=await page.evaluate(async()=>{
     if(voice.full || voice.input.length>=150 || !testMic.enabled || voice.ctx!==handoffContext ||
-       !$('connection').textContent.includes('Recording'))throw Error('Long outage interrupted microphone capture');
+       !$('voice-label').textContent.includes('Recording'))throw Error('Long outage interrupted microphone capture');
     const id=voice.blocks[0].id;
     if((await fileStore('get',id)).frames.length!==120)throw Error('Missing buffered audio');
     return {id,count:micPackets};
@@ -497,6 +497,7 @@ async (page,fixture={}) => {
     for(let i=0;i<160;i++)voice.mic.port.onmessage({data:new ArrayBuffer(5120)});
   });
   await page.waitForFunction(()=>voice?.full && $('connection').textContent.includes('Storage full'));
+  if(!await page.locator('#connectionStatus').isVisible())throw Error('Recording storage failure is hidden');
   const retained=await page.evaluate(()=>micPackets);
   offline=false;await page.evaluate(()=>dispatchEvent(new Event('online')));
   await page.waitForFunction(count=>!voice.full && !voice.blocks.length && !voice.packet && !voice.input.length && micPackets>count,retained);

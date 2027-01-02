@@ -26,7 +26,6 @@ function modelSettings() {
   }
   if(!choosingModel)picker.value=snapshot?.model || '';
   picker.disabled=!connected || choosingModel || !models.length || !snapshot?.canSelectModel;
-  $('settings').disabled=!snapshot;
   text($('modelHint'),!models.length ? 'Folder conversations use your configured Codex model.' : !snapshot.canSelectModel ? 'Finish the current turn to change models.' : 'Saved for this conversation.');
 }
 const wide = matchMedia('(min-width: 800px) and (min-height: 500px)');
@@ -153,8 +152,8 @@ function responseStatus() {
   const local=queued().filter(item=>item.chat===(chat || null) && !item.cancelled && !messages.some(message=>message.phoneID?.toLowerCase()===item.id) && !(current && snapshot.queue?.some(message=>message.id.toLowerCase()===item.id)));
   const pending=pendingReplies.get(chat);
   let label='';
-  if(!connected)label=local.length || pending ? 'Saved offline' : current && snapshot.canCancel ? 'Reconnecting' : '';
-  else if(!current)label=chat ? 'Refreshing conversation' : '';
+  if(!connected)label=local.length || pending ? 'Saved offline' : '';
+  else if(!current)label='';
   else if(cancelling?.chat===chat && cancelling.turn===snapshot.turn)label='Stopping';
   else if(snapshot.approval)label=deciding?.chat===chat ? 'Submitting decision' : 'Approval needed';
   else if(snapshot.paused)label='Paused';
@@ -177,8 +176,7 @@ function responseStatus() {
 }
 function connection() {
   modelSettings();
-  text($('connectionRoute'),connected ? route : 'Reconnecting');
-  const buffered=voice && (voice.blocks.length || voice.input.length>12);
+  text($('connectionRoute'),connected ? route : 'Offline');
   if(voice && !voice.playbackOnly) {
     const stalled=!voice.muted && !voice.full && !voice.switching && performance.now()-voice.lastCapture>2000;
     if(stalled && !voice.stalled)voice.stalls++;
@@ -187,11 +185,12 @@ function connection() {
   }
   const capture=voice?.playbackOnly ? 'Spoken replies paused' : voice?.full ? 'Storage full · recording paused' : voice?.interrupted || voice?.track?.getAudioTracks()[0]?.muted || (voice && performance.now()-voice.lastCapture>2000) ? 'Audio paused' :
     voice?.muted ? 'Muted' : 'Recording';
-  $('connectionStatus').hidden=connected!==false && !voice?.disconnected && !voice?.full;
-  text($('connection'), voice?.full ? capture : voice?.disconnected ? capture+' · reconnecting…' : connected===false ? 'Offline · messages saved on this device' : '');
+  $('connectionStatus').hidden=!voice?.full && !voice?.interrupted;
+  $('retryConnection').hidden=connected!==false && !voice?.disconnected;
+  text($('connection'), voice?.full ? capture : voice?.interrupted ? 'Audio paused · tap Resume voice' : '');
   if(voice?.disconnected) {
-    text($('status'),voice.interrupted ? 'Paused' : 'Disconnected'); text($('voice-label'),voice.interrupted?'Resume':capture);
-    $('talk').ariaLabel=voice.interrupted ? 'Resume voice' : 'Reconnecting'; $('talk').dataset.phase='disconnected';
+    text($('status'),voice.interrupted ? 'Paused' : capture); text($('voice-label'),voice.interrupted?'Resume':capture);
+    $('talk').ariaLabel=voice.interrupted ? 'Resume voice' : capture; $('talk').dataset.phase='disconnected';
     $('end').hidden=false;
   }
   for(const id of ['mute','pause','interrupt']) $(id).disabled=!!voice?.disconnected;
@@ -200,7 +199,7 @@ function connection() {
   updateSpeakReplies();
   if(voice?.playbackOnly)$('talk').disabled=!!starting || !connected || snapshot?.voice.phase!=='idle';
   if(starting) { $('talk').dataset.phase='starting'; $('talk').ariaLabel=starting.playbackOnly?'Starting spoken replies':'Starting voice'; }
-  if(!connected && !voice) text($('status'),connected===null ? 'Connecting…' : 'Offline');
+  if(!connected && !voice) text($('status'),'');
   $('fresh').disabled = !connected; $('history').disabled = !connected && !chatCache.size;
   $('newChat').disabled = !connected;
   for(const row of $('list').children) row.disabled=!connected && (!chatCache.has(row.dataset.chat) || !!voice || !!starting);
@@ -250,13 +249,8 @@ function connection() {
       text($('status'),(capturing ? phase==='recording' ? 'Recording' : 'Listening' : 'Microphone inactive')+' · '+replyLabel);
     }
   }
-  const symbol=voice?.disconnected || connected===false ? 'offline' : 'thinking';
-  $('statusBadge').querySelector('use').setAttribute('href','#i-'+symbol);
-  $('statusBadge').toggleAttribute('data-alert',connected===false || !!voice?.disconnected);
-  $('statusBadge').toggleAttribute('data-idle',!!connected);
-  $('statusBadge').title=$('status').textContent; $('talk').title=$('status').textContent+' · '+$('talk').ariaLabel;
-  text($('pocketStatus'),voice?.disconnected ? $('connection').textContent : voice && !voice.wake ? 'Screen wake lock unavailable · check Low Power Mode' : snapshot?.voice.message || 'Voice stays on');
-  if(voice && !voice.disconnected && buffered && !voice.muted)text($('voice-label'),voice.full ? 'Paused' : 'Catching up…');
+  $('talk').title=$('talk').ariaLabel;
+  text($('pocketStatus'),voice?.disconnected ? capture : voice && !voice.wake ? 'Screen wake lock unavailable · check Low Power Mode' : snapshot?.voice.message || 'Voice stays on');
 }
 function outbox() {
   const list=$('outbox'), old=new Map(Array.from(list.children,el=>[el.key,el]));
@@ -475,7 +469,7 @@ async function api(action, fields = {}) {
   if(res.status===413)throw Error('This attachment is too large. Choose a file up to 5 MB.');
   if (!res.ok) throw unavailable('The Mac is unavailable. Check the connection and try again.');
   let data;
-  try { data=await res.json(); } catch { throw unavailable('The Mac’s reply was interrupted. Reconnecting…'); }
+  try { data=await res.json(); } catch { throw unavailable('The Mac’s reply was interrupted. Try again.'); }
   if (data.status !== 'ok') throw Error(data.error || 'The Mac could not complete this action.');
   return data;
 }
@@ -1721,7 +1715,7 @@ addEventListener('phone-connection',event=>{
   $('remoteNotice').textContent=event.detail;
   $('remoteNotice').hidden=!event.detail;
 });
-addEventListener('phone-route',event=>{route=event.detail;text($('connectionRoute'),connected ? route : 'Reconnecting');});
+addEventListener('phone-route',event=>{route=event.detail;text($('connectionRoute'),connected ? route : 'Offline');});
 $('retryOffline').onclick=()=>{void enableOffline().then(()=>checkRelease(true));};
 // Give the first chat and sidebar priority over downloading the offline shell.
 requestAnimationFrame(()=>requestAnimationFrame(()=>{void enableOffline().then(()=>checkRelease());}));
