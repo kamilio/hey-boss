@@ -40,6 +40,7 @@ final class VoiceLifecycleTests: XCTestCase {
 
             status = try await fixture(["offline": true])
             let played = try XCTUnwrap(status["played"] as? Int)
+            let savedOutputSent = try XCTUnwrap(status["outputSent"] as? Int)
             let input = try XCTUnwrap(status["inputBytes"] as? Int)
             let accepted = try XCTUnwrap(status["inputAccepted"] as? Int)
             deadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -56,10 +57,11 @@ final class VoiceLifecycleTests: XCTestCase {
             deadline = ContinuousClock.now.advanced(by: .seconds(8))
             repeat {
                 try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
-            } while (store.reconnecting || (status["played"] as? Int ?? 0) <= played || (status["inputBytes"] as? Int ?? 0) <= input) && ContinuousClock.now < deadline
+            } while (store.reconnecting || (status["played"] as? Int ?? 0) <= savedOutputSent || (status["inputBytes"] as? Int ?? 0) <= input) && ContinuousClock.now < deadline
             XCTAssertEqual(status["session"] as? String, session)
             XCTAssertEqual((status["startOptions"] as? [Any])?.count, 1, "Recovery must resume the original session.")
-            XCTAssertGreaterThan(status["played"] as? Int ?? 0, played, "Recovery must report audio actually played.")
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, savedOutputSent,
+                                 "Recovery must play audio sent after the outage began.")
             XCTAssertGreaterThan(status["inputBytes"] as? Int ?? 0, input)
             let requests = try XCTUnwrap(status["playbackRequests"] as? [[String: Int]])
             XCTAssertFalse(requests.isEmpty)

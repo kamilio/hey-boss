@@ -283,7 +283,7 @@ extension TransportRoutingTests {
             let accepted = try XCTUnwrap(status["inputAccepted"] as? Int)
             let opens = try XCTUnwrap(status["bridgeOpens"] as? Int)
             let held = try XCTUnwrap((status["playbackRequests"] as? [[String: Int]])?.last)
-            let received = try XCTUnwrap(held["received"])
+            let savedOutputSent = try XCTUnwrap(status["outputSent"] as? Int)
             XCTAssertEqual(held["input"], accepted)
 
             if losesPath { transport.networkChanged(interfaces: [], cellular: false) }
@@ -302,7 +302,7 @@ extension TransportRoutingTests {
             deadline = ContinuousClock.now.advanced(by: .seconds(8))
             repeat {
                 try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
-            } while ((status["played"] as? Int ?? 0) <= received || store.reconnecting) && ContinuousClock.now < deadline
+            } while ((status["played"] as? Int ?? 0) <= savedOutputSent || store.reconnecting) && ContinuousClock.now < deadline
             XCTAssertEqual(status["session"] as? String, session)
             XCTAssertEqual((status["startRequests"] as? [String])?.count, 1)
             XCTAssertEqual(status["pendingRemoteInput"] as? Int, udp && !losesPath ? 0 : 1)
@@ -310,8 +310,8 @@ extension TransportRoutingTests {
                            "Retired requests must retry the accepted packet exactly once with its original identity.")
             XCTAssertEqual(status["inputMismatches"] as? Int, 0)
             XCTAssertGreaterThan(status["inputAccepted"] as? Int ?? 0, accepted)
-            XCTAssertGreaterThan(status["played"] as? Int ?? 0, received,
-                                 "Playback must advance beyond everything buffered before handover.")
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, savedOutputSent,
+                                 "Recovery must play audio sent after handover began.")
             XCTAssertEqual(status["bridgeOpens"] as? Int, udp ? 0 : opens + 1)
             XCTAssertTrue(store.voiceOn, store.notice)
             XCTAssertFalse(store.reconnecting)

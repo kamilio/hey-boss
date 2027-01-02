@@ -1547,6 +1547,7 @@ extension ProtocolTests {
             XCTAssertGreaterThanOrEqual((latest["received"] ?? 0) - (latest["played"] ?? 0), 30000)
             status = try await fixture(["offline": true])
             let before = try XCTUnwrap((status["playbackRequests"] as? [[String: Int]])?.last)
+            let savedOutputSent = try XCTUnwrap(status["outputSent"] as? Int)
             deadline = ContinuousClock.now.advanced(by: .seconds(2))
             while !store.reconnecting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
             XCTAssertTrue(store.reconnecting)
@@ -1556,7 +1557,7 @@ extension ProtocolTests {
             deadline = ContinuousClock.now.advanced(by: .seconds(3))
             repeat {
                 try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
-            } while (store.reconnecting || (latest["request"] ?? 0) <= (before["request"] ?? 0)) && ContinuousClock.now < deadline
+            } while (store.reconnecting || (status["played"] as? Int ?? 0) <= savedOutputSent) && ContinuousClock.now < deadline
             let requests = try XCTUnwrap(status["playbackRequests"] as? [[String: Int]])
             let recovered = try XCTUnwrap(requests.first { ($0["request"] ?? 0) > (before["request"] ?? 0) })
             XCTAssertGreaterThanOrEqual(recovered["received"] ?? -1, before["received"] ?? 0,
@@ -1564,6 +1565,8 @@ extension ProtocolTests {
             XCTAssertGreaterThan(recovered["played"] ?? 0, before["played"] ?? 0,
                                  "Buffered output must keep reaching playback completion while responses are unavailable.")
             XCTAssertLessThanOrEqual(recovered["played"] ?? Int.max, recovered["received"] ?? 0)
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, savedOutputSent,
+                                 "Recovery must play audio sent after the outage began.")
             XCTAssertEqual(status["inputMismatches"] as? Int, 0)
             XCTAssertTrue(store.voiceOn, store.notice)
             XCTAssertFalse(store.reconnecting)
@@ -1855,7 +1858,7 @@ extension ProtocolTests {
             status = try await fixture(["offline": true])
             let played = try XCTUnwrap(status["played"] as? Int)
             let input = try XCTUnwrap(status["inputBytes"] as? Int)
-            let received = try XCTUnwrap((status["playbackRequests"] as? [[String: Int]])?.last?["received"])
+            let savedOutputSent = try XCTUnwrap(status["outputSent"] as? Int)
             deadline = ContinuousClock.now.advanced(by: .seconds(3))
             while !store.reconnecting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
             XCTAssertTrue(store.reconnecting)
@@ -1870,11 +1873,11 @@ extension ProtocolTests {
             deadline = ContinuousClock.now.advanced(by: .seconds(8))
             repeat {
                 try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
-            } while (store.reconnecting || (status["played"] as? Int ?? 0) <= received || (status["inputBytes"] as? Int ?? 0) <= input) && ContinuousClock.now < deadline
+            } while (store.reconnecting || (status["played"] as? Int ?? 0) <= savedOutputSent || (status["inputBytes"] as? Int ?? 0) <= input) && ContinuousClock.now < deadline
             XCTAssertEqual(status["session"] as? String, session)
             XCTAssertEqual((status["startRequests"] as? [String])?.count, 1, "Recovery must retain the original session.")
-            XCTAssertGreaterThan(status["played"] as? Int ?? 0, received,
-                                 "Playback must advance beyond audio buffered before the outage.")
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, savedOutputSent,
+                                 "Recovery must play audio sent after the outage began.")
             XCTAssertGreaterThan(status["inputBytes"] as? Int ?? 0, input)
             XCTAssertEqual(status["inputMismatches"] as? Int, 0)
             XCTAssertEqual(status["bridgeOpens"] as? Int, 0, "Native voice recovery must work with the WSS bridge unavailable.")

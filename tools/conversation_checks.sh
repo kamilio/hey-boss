@@ -12,6 +12,7 @@ HEY_BOSS_AUDIT_SLIDE_NARRATION="$root/slide-narration" "$2"
 HEY_BOSS_AUDIT_SLIDES="$root/slides" "$2"
 HEY_BOSS_AUDIT_PHONE_WATCH="$root/watch" "$2"
 HEY_BOSS_AUDIT_PHONE_HANDOFF=1 "$2"
+HEY_BOSS_AUDIT_PHONE_CONTINUITY=1 "$2"
 HEY_BOSS_AUDIT_CHAT_OPEN="$root/open" "$2"
 HEY_BOSS_AUDIT_CHAT_ACTIVATION="$root/activation" "$2"
 HEY_BOSS_AUDIT_MODELS="$root/models" "$2"
@@ -43,6 +44,7 @@ say -v Alex -o "$root/second.aiff" 'Which fruit did I mention earlier? Answer in
 for turn in first second; do
   ffmpeg -nostdin -loglevel error -i "$root/$turn.aiff" -ar 16000 -ac 1 -f s16le "$root/$turn.pcm"
 done
+HEY_BOSS_CLI_PATH="$1" HEY_BOSS_AUDIT_WATCHDOG="$root" "$2"
 HEY_BOSS_CLI_PATH="$1" HEY_BOSS_AUDIT_PHONE="$root" "$2"
 say -v Samantha -o "$root/question.aiff" 'What is an AWS region?'
 ffmpeg -nostdin -loglevel error -i "$root/question.aiff" -ar 16000 -ac 1 -f s16le "$root/question.pcm"
