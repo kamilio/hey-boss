@@ -285,6 +285,7 @@ final class Transport {
     private var updated = Date.distantPast
     private let pathMonitor = NWPathMonitor()
     private var networkRevision = 0
+    private var networkInterfaces: [Int]?
     private(set) var route = "Wi-Fi"
     init(_ connection: Connection) {
         self.connection = connection
@@ -311,11 +312,27 @@ final class Transport {
         diagnostics.route = path.status != .satisfied ? .unavailable : path.usesInterfaceType(.wifi) ? .wifi :
             path.usesInterfaceType(.cellular) ? .cellular : path.usesInterfaceType(.wiredEthernet) ? .wired : .other
         diagnostics.record(.network_changed)
-        guard connection.remote != nil else { return }
+        networkChanged(interfaces: path.status == .satisfied
+            ? path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.index).sorted() : [],
+            cellular: path.usesInterfaceType(.cellular))
+    }
+
+    func networkChanged(interfaces: [Int], cellular: Bool) {
+        guard !closed, connection.remote != nil else { return }
+        if networkInterfaces == interfaces {
+            if !interfaces.isEmpty, !cellular { startLocalProbe() }
+            return
+        }
+        if networkInterfaces != nil {
+            // The old WebSocket can remain alive after its interface disappears.
+            // Return control to callers without replaying any pending POST.
+            tunnel?.close(); tunnel = nil
+        }
+        networkInterfaces = interfaces
         networkRevision += 1
         let revision = networkRevision
         probing?.cancel(); probing = nil; checked = .distantPast
-        if path.status == .satisfied, !path.usesInterfaceType(.cellular) {
+        if !interfaces.isEmpty, !cellular {
             startLocalProbe()
             return
         }
