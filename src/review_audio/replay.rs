@@ -205,7 +205,7 @@ fn synthetic_turn_boundaries() {
             "",
             1200,
         ),
-        ("short answer", "Yes.", 0, "", 2500),
+        ("short answer", "Yes.", 0, "", 1500),
         ("abandoned opener", "So", 0, "", 3500),
     ] {
         let mut mono = vec![0; 16000];

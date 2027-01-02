@@ -94,7 +94,7 @@ impl SmartTurn {
     pub(super) fn continuing(&self) -> bool {
         // A short answer can sound tentative. Extend short openers only when
         // both votes strongly reject completion; longer phrases use the model's midpoint.
-        let threshold = if self.voiced_frames < 45 { 0.20 } else { 0.50 };
+        let threshold = if self.voiced_frames < 45 { 0.10 } else { 0.50 };
         self.first.is_some_and(|p| p < threshold) && self.second.is_some_and(|p| p < threshold)
     }
     pub(super) fn push(&mut self, frame: [i16; 320], speech: bool, quiet: usize) -> bool {
@@ -160,7 +160,12 @@ impl SmartTurn {
                 && !self.second.is_some_and(|p| p < 0.90)
                 && quiet >= if fast { 60 } else { 80 };
         }
-        // Short answers need stronger evidence to protect tentative openers.
+        // Single words often score low even when complete. Give them 1.5 s
+        // unless both checks strongly predict an unfinished opener.
+        if self.voiced_frames < 45 && quiet >= 75 && self.second.is_some() && !self.continuing() {
+            return true;
+        }
+        // Short answers need stronger evidence to finish earlier.
         let (threshold, delay) = if self.voiced_frames < 45 {
             (0.98, 55)
         } else {
@@ -313,7 +318,9 @@ mod tests {
             (125, 0.98, 0.94, Some(45)),
             (100, 0.9200, 0.9381, Some(45)),
             (20, 0.9880, 0.9889, Some(55)),
-            (20, 0.92, 0.99, None),
+            (20, 0.92, 0.99, Some(75)),
+            (20, 0.0366, 0.1829, Some(75)),
+            (20, 0.0081, 0.0214, None),
             (125, 0.999, 0.80, None),
             (125, 0.80, 0.999, None),
         ] {
@@ -355,13 +362,13 @@ mod tests {
     }
 
     #[test]
-    fn short_openers_need_two_strong_votes() {
+    fn short_openers_need_two_strong_votes_to_finish_before_the_fallback() {
         let (mut detector, requests, results) = detector();
         for _ in 0..44 {
             detector.push([0; 320], true, 0);
         }
-        for quiet in 1..125 {
-            assert!(!detector.push([0; 320], false, quiet));
+        for quiet in 1..=75 {
+            assert_eq!(detector.push([0; 320], false, quiet), quiet == 75);
             if let Ok((generation, _)) = requests.try_recv() {
                 results.send((generation, 0.95)).unwrap();
             }
@@ -383,7 +390,10 @@ mod tests {
                 detector.push([0; 320], true, 0);
             }
             for quiet in 1..=125 {
-                assert!(!detector.push([0; 320], false, quiet));
+                assert_eq!(
+                    detector.push([0; 320], false, quiet),
+                    voiced == 8 && !continuing && quiet >= 75
+                );
                 if let Ok((generation, _)) = requests.try_recv() {
                     results
                         .send((generation, if quiet == 20 { first } else { second }))

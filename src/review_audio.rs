@@ -9,6 +9,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_audio_ends_a_stuck_speech_prediction_and_allows_the_next_turn() {
+        let mut turn = Turn::new(true);
+        for _ in 0..2 {
+            for _ in 0..7 {
+                assert_eq!(turn.push_audio(&[2000; 320], true, false), None);
+            }
+            assert_eq!(
+                turn.push_audio(&[2000; 320], true, false),
+                Some(Edge::Start)
+            );
+            for _ in 0..174 {
+                assert_eq!(turn.push_audio(&[8; 320], true, true), None);
+            }
+            assert_eq!(turn.push_audio(&[500; 320], true, true), None);
+            for _ in 0..174 {
+                assert_eq!(turn.push_audio(&[8; 320], true, true), None);
+            }
+            assert_eq!(turn.push_audio(&[8; 320], true, true), Some(Edge::End));
+        }
+    }
+
+    #[test]
     fn thinking_pause_is_bounded_even_when_the_model_predicts_more() {
         let mut gate = Turn::new(true);
         for _ in 0..8 {
@@ -123,6 +145,7 @@ struct Turn {
     consecutive: usize,
     conversation: bool,
     speech_run: usize,
+    low_energy: usize,
 }
 
 impl Turn {
@@ -133,6 +156,7 @@ impl Turn {
             consecutive: 0,
             conversation,
             speech_run: 0,
+            low_energy: 0,
         }
     }
 
@@ -147,6 +171,27 @@ impl Turn {
             } else {
                 0.96
             }
+    }
+
+    fn push_audio(&mut self, samples: &[i16; 320], speech: bool, continuing: bool) -> Option<Edge> {
+        // Bound a stuck speech prediction using actual 20 ms microphone frames.
+        // Never advance this clock on an empty exchange or a network timeout.
+        if self.conversation && self.active {
+            let power: i64 = samples.iter().map(|&s| i64::from(s).pow(2)).sum();
+            // -50 dBFS, matching the phone's quiet guard.
+            self.low_energy = if power < 320 * 103 * 103 {
+                self.low_energy + 1
+            } else {
+                0
+            };
+            if self.low_energy >= 175 {
+                *self = Self::new(true);
+                return Some(Edge::End);
+            }
+        } else {
+            self.low_energy = 0;
+        }
+        self.push(speech, continuing)
     }
 
     fn push(&mut self, speech: bool, continuing: bool) -> Option<Edge> {
@@ -293,7 +338,8 @@ pub fn stream(
             }
             history.push_back(frame);
         }
-        let mut edge = turn.push(
+        let mut edge = turn.push_audio(
+            &samples,
             speech,
             smart
                 .as_ref()
