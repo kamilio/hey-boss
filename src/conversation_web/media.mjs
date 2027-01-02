@@ -202,7 +202,8 @@ window.HeyBossMedia = {
       }
       const viewport=scroller.getBoundingClientRect(),x=viewport.left+scroller.clientLeft,y=viewport.top+scroller.clientTop;
       // Only new targets move the viewport. Replayed state and later layouts retain manual pan.
-      pendingPan=[];
+      // An earlier image can still shift the target after the first pan.
+      if(!deck || ![...deck.pages[deck.index-1].querySelectorAll('img')].some(img=>!img.complete))pendingPan=[];
       if(left<x+24 || right>x+scroller.clientWidth-24)scroller.scrollLeft+=(left+right)/2-x-scroller.clientWidth/2;
       if(top<y+24 || bottom>y+scroller.clientHeight-24)scroller.scrollTop+=(top+bottom)/2-y-scroller.clientHeight/2;
     }
@@ -336,7 +337,9 @@ window.HeyBossMedia = {
       deck=current;source=encoded;image.hidden=true;get('presentationPaper').hidden=true;
       stage.classList.add('has-slides');stage.ariaLabel='Slides';stage.append(host);
       for(const page of pages)observer.observe(page.firstElementChild);
-      for(const image of host.querySelectorAll('img'))image.onload=layout;
+      for(const image of host.querySelectorAll('img'))image.onload=image.onerror=()=>{
+        if(deck===current && current.pages[current.index-1]?.contains(image)){layout();panCues();}
+      };
       current.previous.onclick=()=>navigate(current.index-1,true);current.next.onclick=()=>navigate(current.index+1,true);
       const pending=cues;
       navigate(pending.index);

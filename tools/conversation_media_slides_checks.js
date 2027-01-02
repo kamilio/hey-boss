@@ -258,6 +258,17 @@ const server=http.createServer((req,res)=>{
         await page.waitForFunction(()=>document.querySelector('.slide-page img').clientWidth>600);
         await checkCueVisible(page,'highlight');
         await page.setViewportSize({width:1200,height:800});
+        await page.evaluate(async slides=>{
+          await media.show({kind:'Slides',id:'late-image'},{slides});
+          const [upper,target]=document.querySelectorAll('.slide-page img');
+          await target.decode();
+          document.querySelector('#presentationFit').click();
+          upper.removeAttribute('src');
+          upper.src='data:image/svg+xml;base64,'+btoa('<svg xmlns="http://www.w3.org/2000/svg" width="600" height="1800"/>');
+          media.cue({highlightBox:{ref:'s1-e2',x:.4,y:.8,w:.1,h:.05}});
+          await upper.decode();
+        },encode({markdown:'![Upper](tall)\n\n![Target](tall)',assets:{tall:'data:image/svg+xml;base64,'+Buffer.from(tall).toString('base64')}}));
+        await checkCueVisible(page,'highlight');
         // Cues received before the deck data must retain their target slide and region.
         await page.evaluate(async slides=>{
           await media.show({kind:'Slides',id:'pending'});
