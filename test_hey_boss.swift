@@ -17,6 +17,9 @@ func audit() {
     if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_MESSAGE_STATES"] {
         app.finishLaunching(); try! auditMessageStates(path); return
     }
+    if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_WATCHDOG"] {
+        app.finishLaunching(); try! auditWatchdogSpokenReply(path); return
+    }
     if let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SYNTHESIS_INTERRUPTION"] {
         app.finishLaunching(); try! auditSynthesisInterruption(path); return
     }
@@ -70,6 +73,9 @@ func audit() {
         Task { @MainActor in await auditConversationCircuit(root); exit(0) }
         app.run(); return
     }
+    if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_CONTINUITY"] != nil {
+        app.finishLaunching(); auditPhoneContinuity(); return
+    }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_HANDOFF"] != nil {
         let start = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"start","keepRecording":true}"#.utf8))
         let legacyRequest = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"exchange"}"#.utf8))
@@ -100,14 +106,22 @@ func audit() {
         // A full detector pipe must retain the packet without acknowledging it.
         let filler = [UInt8](repeating:0x7f,count:Int(PIPE_BUF))
         while Darwin.write(writer.fileDescriptor, filler, filler.count) == filler.count {}
-        let first = Data((0..<30720).map { UInt8($0 % 251) })
-        precondition(first.count <= ReviewAudio.phoneInputBytes)
+        let first = Data((0..<131072).map { UInt8($0 % 251) })
+        precondition(first.count == ReviewAudio.phoneInputBytes)
         precondition(exchange(1, first) == 0)
+        precondition(exchange(2, Data(repeating:0x35,count:5120)) == 0, "A newer sequence must not replace blocked capture")
+        let changed = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:
+            ["action":"exchange", "input":1, "pcm":Data(repeating:0,count:first.count).base64EncodedString()]))
+        precondition((try? audio.exchange(changed)) == nil, "A retry cannot change retained bytes")
+        let oversized = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:
+            ["action":"exchange", "input":2, "pcm":Data(count:first.count + 4).base64EncodedString()]))
+        precondition((try? audio.exchange(oversized)) == nil, "Retained input must remain bounded")
         let capacity = drain().count
-        precondition(capacity >= 2 * filler.count)
+        precondition(capacity >= 2 * filler.count && capacity < first.count)
         // Leave exactly one atomic write free, forcing a partial packet receipt.
         for _ in 0..<(capacity / filler.count - 1) { precondition(Darwin.write(writer.fileDescriptor, filler, filler.count) == filler.count) }
         precondition(exchange(1, first) == 0)
+        precondition(exchange(2, Data(repeating:0x35,count:5120)) == 0, "A newer sequence must not abandon a partially written packet")
         let partial = drain()
         precondition(partial.count == capacity && partial.suffix(filler.count) == first.prefix(filler.count))
         precondition(audio.auditPhoneActive)
@@ -118,24 +132,68 @@ func audit() {
             precondition(!audio.stopped && !audio.suspended && !audio.auditPhoneActive && audio.phoneSession == session)
         }
         var captured = Data(first.prefix(filler.count))
-        for _ in 0..<64 {
-            let ack = exchange(1, first); captured.append(drain())
-            if ack == 1 { break }
+        let deadline = Date().addingTimeInterval(2)
+        while captured.count < first.count && Date() < deadline {
+            // No exchanges or retries: pipe readiness must finish the retained packet.
+            RunLoop.current.run(until:Date().addingTimeInterval(0.001))
+            captured.append(drain())
         }
+        precondition(captured == first, "Readiness drain lost, repeated or stalled capture")
+        precondition(try! audio.exchange(legacyRequest)["input"] as! Int == 1, "Only a fully written packet may be acknowledged")
         precondition(audio.auditPhoneActive, "The returning phone must reacquire its sleep assertion")
-        precondition(captured == first, "Backpressure lost or repeated capture")
         audio.auditPhoneAway(3600)
         precondition(exchange(1, first) == 1 && drain().isEmpty, "Lost reply replayed accepted capture")
         let second = Data(repeating:0x35,count:5120)
-        precondition(exchange(2, second, capture:false) == 2 && drain().isEmpty, "Old chat audio reached the new chat")
-        precondition(exchange(1, first) == 2 && drain().isEmpty, "Late old packet was replayed")
+        precondition(exchange(2, second) == 2 && drain() == second, "Deferred next sequence must be accepted exactly once after recovery")
+        precondition(exchange(2, second) == 2 && drain().isEmpty, "A duplicate next sequence must not write twice")
+        precondition(exchange(3, second, capture:false) == 3 && drain().isEmpty, "Old chat audio reached the new chat")
+        precondition(exchange(1, first) == 3 && drain().isEmpty, "Late old packet was replayed")
         audio.muteInput(true)
         audio.auditPhoneAway(3600)
-        precondition(exchange(3, second) == 3 && drain().isEmpty && audio.inputMuted, "Reconnection must honor explicit mute")
+        precondition(exchange(4, second) == 4 && drain().isEmpty && audio.inputMuted, "Reconnection must honor explicit mute")
         audio.muteInput(false)
-        precondition(exchange(3, second) == 3 && drain().isEmpty, "Unmuting must not replay discarded capture")
-        precondition(exchange(4, second) == 4 && drain() == second)
-        print("Phone capture survives backpressure, lost replies, chat changes and late retries")
+        precondition(exchange(4, second) == 4 && drain().isEmpty, "Unmuting must not replay discarded capture")
+        precondition(exchange(5, second) == 5 && drain() == second)
+        while Darwin.write(writer.fileDescriptor, filler, filler.count) == filler.count {}
+        precondition(exchange(6, first) == 5)
+        audio.muteInput(true)
+        precondition(drain().count == capacity)
+        RunLoop.current.run(until:Date().addingTimeInterval(0.01))
+        audio.muteInput(false)
+        precondition(exchange(6, first) == 6 && drain().isEmpty, "Mute must cancel the pending readiness drain")
+        let legacyPCM = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:
+            ["action":"exchange", "pcm":second.base64EncodedString()]))
+        _ = try! audio.exchange(legacyPCM)
+        precondition(drain() == second, "Unsequenced legacy microphone input must still write immediately")
+        while Darwin.write(writer.fileDescriptor, filler, filler.count) == filler.count {}
+        precondition(exchange(7, first) == 6)
+        _ = try! audio.exchange(legacyRequest, capture:false)
+        precondition(drain().count == capacity)
+        RunLoop.current.run(until:Date().addingTimeInterval(0.01))
+        precondition(exchange(7, first) == 7 && drain().isEmpty, "Changing chats must cancel retained capture even without new PCM")
+        print("Phone capture drains a bounded 128 KiB packet between exchanges and survives backpressure, lost replies, next sequences and mute")
+        for suspend in [false, true] {
+            let closing = ReviewAudio(), closingPipe = Pipe()
+            closing.phoneSession = UUID(); closing.phoneDuplex = true
+            let closingWriter = closingPipe.fileHandleForWriting, closingReader = closingPipe.fileHandleForReading
+            for file in [closingWriter, closingReader] { _ = fcntl(file.fileDescriptor, F_SETFL, fcntl(file.fileDescriptor, F_GETFL) | O_NONBLOCK) }
+            closing.auditPhoneInput(closingWriter)
+            while Darwin.write(closingWriter.fileDescriptor, filler, filler.count) == filler.count {}
+            let request = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:
+                ["action":"exchange", "input":1, "pcm":first.base64EncodedString()]))
+            precondition(try! closing.exchange(request)["input"] as! Int == 0)
+            if suspend { closing.suspend() } else { closing.stop() }
+            var buffer = [UInt8](repeating:0,count:16384), discarded = 0
+            while true {
+                let count = Darwin.read(closingReader.fileDescriptor, &buffer, buffer.count)
+                if count <= 0 { break }
+                discarded += count
+            }
+            precondition(discarded == capacity, "Closing the detector must discard pending capture")
+            RunLoop.current.run(until:Date().addingTimeInterval(0.01))
+            precondition(Darwin.read(closingReader.fileDescriptor, &buffer, 1) == 0, "Closing the detector must cancel readiness and close its duplicate descriptor")
+            closing.stop()
+        }
         let format = AVAudioFormat(standardFormatWithSampleRate:16000, channels:1)!
         let buffer = AVAudioPCMBuffer(pcmFormat:format, frameCapacity:48000)!
         buffer.frameLength = 48000
@@ -146,9 +204,9 @@ func audit() {
             fields["playbackMilliseconds"] = window
             let request = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:fields))
             let reply = try! audio.exchange(request)
-            let room = played + 16 * min(1500, max(500, window ?? 500))
-            let packetEnd = received + (received == 0 ? 8000 : 12000)
-            precondition((reply["moreAudio"] as? Bool == true) == (packetEnd < min(48000, room) && reply["paused"] as? Bool != true))
+            let frames = ((reply["pcm"] as? String).flatMap { Data(base64Encoded:$0) }?.count ?? 0) / 2
+            let room = played + 16 * min(3000, max(500, window ?? 500))
+            precondition((reply["moreAudio"] as? Bool == true) == (frames > 0 && received + frames < min(48000, room)))
             guard let encoded = reply["pcm"] as? String else { return 0 }
             precondition(reply["offset"] as? Int == received)
             return Data(base64Encoded:encoded)!.count / 2
@@ -157,7 +215,7 @@ func audit() {
         precondition(fetch(0, 0, Int.min) == 8000)
         precondition(fetch(8000, 0) == 0)
         precondition(fetch(8000, 0, 1500) == 16000)
-        precondition(fetch(24000, 0, Int.max) == 0)
+        precondition(fetch(24000, 0, Int.max) == 24000)
         precondition(fetch(24000, 0, 1500) == 0)
         precondition(fetch(24000, 3200, 1500) == 3200)
         audio.auditPhoneAway(86400)
@@ -168,38 +226,55 @@ func audit() {
         audio.resume()
         precondition(fetch(3200, 3200, 1500) == 24000)
         print("Phone playback reserve respects legacy, packet and heard-frame limits")
-        let slow = ReviewAudio()
-        slow.phoneSession = UUID()
-        let longBuffer = AVAudioPCMBuffer(pcmFormat:format, frameCapacity:160000)!
-        longBuffer.frameLength = longBuffer.frameCapacity
-        longBuffer.floatChannelData![0].initialize(repeating:0, count:Int(longBuffer.frameLength))
-        slow.auditPhonePlayback(longBuffer)
-        var received = 0, played = 0
-        // Warm the reserve, then acknowledge 800 ms between requests. Exercise
-        // actual PCM responses; each exchange must replace all consumed frames.
-        for exchange in 0..<10 {
-            if exchange >= 2 {
-                precondition(received - played >= 12800, "Playback reserve ran out between 800 ms exchanges")
-                played += 12800
+        for rate in [16000, 22050, 24000, 44100, 48000] {
+            for (window, milliseconds, startup, cadence): (Int?, Int, Int, Int) in [
+                (nil, 500, 500, 200), (500, 500, 500, 200), (1500, 1500, 500, 800),
+                (1501, 1501, 1500, 1200), (3000, 3000, 1500, 1200),
+                (Int.min, 500, 500, 200), (Int.max, 3000, 1500, 1200)
+            ] {
+                let slow = ReviewAudio()
+                slow.phoneSession = UUID()
+                let format = AVAudioFormat(standardFormatWithSampleRate:Double(rate), channels:1)!
+                let longBuffer = AVAudioPCMBuffer(pcmFormat:format, frameCapacity:AVAudioFrameCount(rate * 20))!
+                longBuffer.frameLength = longBuffer.frameCapacity
+                longBuffer.floatChannelData![0].initialize(repeating:0, count:Int(longBuffer.frameLength))
+                slow.auditPhonePlayback(longBuffer)
+                let reserve = rate * milliseconds / 1000
+                let first = rate * startup / 1000
+                let consumed = rate * cadence / 1000
+                var received = 0, played = 0
+                // Fill the reserve, verify a full reserve sends nothing, then
+                // replenish actual PCM consumed between slower exchanges.
+                for exchange in 0..<11 {
+                    if exchange >= 3 {
+                        precondition(received - played >= consumed, "Playback reserve ran out between exchanges")
+                        played += consumed
+                    }
+                    var fields: [String:Any] = ["action":"exchange", "generation":0, "received":received, "played":played]
+                    fields["playbackMilliseconds"] = window
+                    let request = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:fields))
+                    let reply = try! slow.exchange(request)
+                    let frames = ((reply["pcm"] as? String).flatMap { Data(base64Encoded:$0) }?.count ?? 0) / 2
+                    precondition(frames == (exchange == 0 ? first : exchange == 1 ? reserve - first : exchange == 2 ? 0 : consumed))
+                    if frames > 0 {
+                        precondition(reply["offset"] as? Int == received && reply["rate"] as? Int == rate)
+                    }
+                    precondition((reply["moreAudio"] as? Bool == true) == (exchange == 0 && first < reserve), "Only an unfilled available reserve should immediately repoll")
+                    received += frames
+                    precondition(received - played <= reserve, "Server exceeded the negotiated reserve")
+                    if exchange >= 1 { precondition(received - played == reserve) }
+                }
+                slow.stopPlayback(); slow.auditPhonePlayback(longBuffer)
+                var fields: [String:Any] = ["action":"exchange", "generation":0, "received":received, "played":received]
+                fields["playbackMilliseconds"] = window
+                let stale = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:fields))
+                let restarted = try! slow.exchange(stale)
+                precondition(restarted["generation"] as? Int == 1 && restarted["offset"] as? Int == 0)
+                precondition(Data(base64Encoded:restarted["pcm"] as! String)!.count / 2 == first, "Stale cursors must not skip a new generation's first packet")
+                slow.stop()
             }
-            let request = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:
-                ["action":"exchange", "generation":0, "received":received, "played":played, "playbackMilliseconds":1500]))
-            let reply = try! slow.exchange(request)
-            let frames = ((reply["pcm"] as? String).flatMap { Data(base64Encoded:$0) }?.count ?? 0) / 2
-            precondition(reply["offset"] as? Int == received)
-            received += frames
-            precondition(received - played <= 24000, "Server exceeded the negotiated reserve")
-            if exchange >= 2 { precondition(frames == 12800, "Each exchange must replenish 800 ms of played audio") }
         }
-        precondition(received > 8 * 12800, "Playback packets must sustain an 800 ms exchange cadence")
-        slow.stopPlayback(); slow.auditPhonePlayback(longBuffer)
-        let stale = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:
-            ["action":"exchange", "generation":0, "received":received, "played":received, "playbackMilliseconds":1500]))
-        let restarted = try! slow.exchange(stale)
-        precondition(restarted["generation"] as? Int == 1 && restarted["offset"] as? Int == 0)
-        precondition(Data(base64Encoded:restarted["pcm"] as! String)!.count / 2 == 8000, "Stale cursors must not skip a new generation's first packet")
-        slow.stop()
-        print("Phone playback fills its bounded reserve across sustained 800 ms exchanges")
+        print("Phone playback preserves legacy startup and bounds cellular reserves across sample rates")
         audio.stop()
         precondition(!audio.auditPhoneActive && audio.stopped)
         precondition((try? audio.exchange(legacyRequest)) == nil && !audio.auditPhoneActive, "A stopped session must not reconnect")
@@ -5935,6 +6010,11 @@ func auditEndedPhoneSession(_ path: String) throws {
     let chatID = UUID(uuidString:state["chat"] as! String)!
     _ = try relaunched.phone(request("stop", ended))
     precondition(restored.audio === audio && !audio.stopped, "An old stop must leave a newer session alone")
+    audio.phoneSession = nil
+    _ = try relaunched.phone(request("stop", ended, chat:missingChat))
+    precondition(restored.audio === audio && !audio.stopped && restored.phase == .listening,
+                 "A stale stop must acknowledge while leaving replacement desktop voice alone")
+    audio.phoneSession = next
     let accepted = try relaunched.phone(request("start", next, chat:chatID))
     precondition(accepted["inputAcknowledged"] as? Bool == true)
     _ = try relaunched.phone(request("stop", next, chat:chatID))
@@ -6628,6 +6708,134 @@ func auditPhonePresentation(_ path: String) throws {
     print("PASS separate phone and desktop charts, delayed media, typed replies and restored queues")
 }
 
+// Run with HEY_BOSS_AUDIT_WATCHDOG=<fixture directory> and HEY_BOSS_CLI_PATH=<cli>.
+// Requires installed Hey Talk, normal audit resources, and a disposable
+// HEY_PRONOUNCE_TEST_HOME under the checkout. first.pcm is the synthetic
+// 16 kHz mono s16le fruit question from tools/conversation_checks.sh.
+// Agent output and playback acknowledgments are simulated; detection, ASR and TTS are real.
+@available(macOS 26, *)
+func auditWatchdogSpokenReply(_ path: String) throws {
+    let environment = ProcessInfo.processInfo.environment
+    guard let cli = environment["HEY_BOSS_CLI_PATH"], !cli.isEmpty,
+          let home = environment["HEY_PRONOUNCE_TEST_HOME"], !home.isEmpty else {
+        preconditionFailure("Set HEY_BOSS_CLI_PATH and a disposable HEY_PRONOUNCE_TEST_HOME")
+    }
+    let fixtures = URL(fileURLWithPath: path)
+    let root = fixtures.appendingPathComponent(".watchdog-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let fixture = try Data(contentsOf: fixtures.appendingPathComponent("first.pcm"))
+    precondition(fixture.count >= 16000 && fixture.count % 2 == 0)
+    var input = Data(count: 25600)
+    input.append(fixture); input.append(Data(count: 128000))
+
+    for boundary in ["control", "recording", "decoding"] {
+        let chat = VoiceConversation(cli: cli, saveURL: root.appendingPathComponent(boundary + "/current.json"))
+        let sessions = VoiceConversation.Sessions(chat)
+        let session = UUID().uuidString
+        var id = "", generation = -1, received = 0, played = 0, rate = 24000
+        func call(_ action: String, _ fields: [String: Any] = [:]) throws -> [String: Any] {
+            var request: [String: Any] = ["action": action, "session": session,
+                "generation": generation, "received": received, "played": played,
+                "playbackMilliseconds": 1500]
+            if !id.isEmpty { request["chat"] = id }
+            request.merge(fields) { _, new in new }
+            return try sessions.phone(JSONDecoder().decode(PhoneRequest.self,
+                from: JSONSerialization.data(withJSONObject: request)))
+        }
+        id = try call("state")["chat"] as! String
+        let started = try call("start", ["duplex": true, "keepRecording": true])
+        let audio = chat.audio!
+        defer { audio.event = { _ in }; chat.stop("Audit finished") }
+        precondition(started["duplex"] as? Bool == true && started["inputAcknowledged"] as? Bool == true)
+        precondition(audio.phoneKeepRecording && audio.phoneSession?.uuidString == session,
+            "Native startup must pass keepRecording through to the audio session")
+        precondition(chat.phase == .listening && !audio.engine.isRunning && chat.backgroundEscape == nil)
+
+        // Same deterministic agent boundary as auditPhone; recognition and synthesis remain real.
+        let wire = Pipe()
+        chat.process = Process(); chat.writer = wire.fileHandleForWriting
+        var fired = false, nonSilent = false, speaking = false, highlighted = false
+        let receive = audio.event
+        audio.event = { event in
+            receive(event)
+            guard !fired, boundary != "control" else { return }
+            let duringRecording = boundary == "recording" && chat.phase == .recording &&
+                (chat.recording?.count ?? 0) >= 16000
+            // receive(.ended) starts ASR; its onMain completion cannot run until
+            // this callback returns, so the decoding boundary has no polling race.
+            let duringDecoding = boundary == "decoding" && chat.phase == .decoding
+            guard duringRecording || duringDecoding else { return }
+            let phase = chat.phase, recording = chat.recording
+            precondition(audio.auditPhoneActive)
+            fired = true
+            audio.auditPhoneAway(121)
+            precondition(chat.audio === audio && !audio.stopped && !audio.suspended,
+                "Watchdog detached the reply's audio session during " + boundary)
+            precondition(chat.phase == phase && chat.recording == recording,
+                "Watchdog changed an unfinished utterance during " + boundary)
+            precondition(!audio.auditPhoneActive, "Offline session must release its sleep assertion")
+        }
+
+        var offset = 0, sequence = 1, answered = false, frames = 0, unheardExchanges = 0
+        let deadline = Date().addingTimeInterval(90)
+        while Date() < deadline {
+            let end = min(input.count, offset + 2560)
+            var fields: [String: Any] = [:]
+            if end > offset {
+                let packet = input.subdata(in: offset..<end).withUnsafeBytes { raw in
+                    raw.bindMemory(to: Int16.self).flatMap { [$0, Int16(0)] }
+                        .withUnsafeBytes { Data($0) }
+                }
+                fields = ["pcm": packet.base64EncodedString(), "input": sequence]
+            }
+            let reply = try call("exchange", fields)
+            precondition(reply["ended"] as? Bool != true, "Voice session ended during " + boundary)
+            if end > offset, reply["input"] as? Int == sequence { offset = end; sequence += 1 }
+            if generation != reply["generation"] as! Int {
+                generation = reply["generation"] as! Int; received = 0; played = 0
+            }
+            if let encoded = reply["pcm"] as? String {
+                precondition(answered, "Unexpected audio before the fixed agent reply")
+                precondition(reply["offset"] as? Int == received)
+                let pcm = Data(base64Encoded: encoded)!
+                precondition(pcm.count % 2 == 0)
+                nonSilent = nonSilent || pcm.contains { $0 != 0 }
+                frames += pcm.count / 2; received += pcm.count / 2
+                rate = reply["rate"] as! Int
+            }
+            let spoken = try call("state")["spoken"] as? Int ?? 0
+            highlighted = highlighted || spoken > 0
+            if received > 0 && unheardExchanges < 3 {
+                precondition(played == 0 && spoken == 0,
+                    "Fetching reply PCM must not advance played-word progress")
+                unheardExchanges += 1
+            } else {
+                played = min(received, played + rate * 80 / 1000)
+            }
+            if !answered, chat.phase == .thinking {
+                precondition(boundary == "control" || fired, "Missed the requested watchdog boundary")
+                let users = chat.conversationHistory.filter { $0["role"] == "user" }
+                precondition(users.count == 1 && users[0]["content"]?.lowercased().contains("fruit") == true,
+                    "ASR must deliver exactly one complete fixture question")
+                chat.event(["InputAccepted": ["message": try call("state")["turn"] as! String]])
+                chat.event(["TurnCompleted": ["status": "Completed", "output": "An apple."]])
+                answered = true
+            }
+            speaking = speaking || chat.phase == .speaking
+            if answered && nonSilent && speaking && highlighted && chat.phase == .listening { break }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+        }
+        precondition(boundary == "control" || fired)
+        precondition(answered && nonSilent && frames > 1600 && speaking && highlighted && unheardExchanges == 3,
+            "Require non-silent reply PCM and played-word progress during " + boundary)
+        precondition(chat.audio === audio && !audio.stopped && audio.auditPhoneActive && chat.phase == .listening,
+            "The same voice session must finish narration and listen again during " + boundary)
+        precondition(chat.conversationHistory.last?["content"] == "An apple.")
+        print("PASS watchdog spoken reply: " + boundary)
+    }
+}
+
 @available(macOS 26, *)
 func auditPhone(_ path: String) throws {
     let root = URL(fileURLWithPath:path), session = UUID().uuidString
@@ -7107,6 +7315,9 @@ func auditInterruptedChat(_ root: String) {
     precondition(VoiceConversation.acknowledgment("Yeah, exactly", during: answer))
     precondition(VoiceConversation.acknowledgment("Exactly", during: answer))
     precondition(!VoiceConversation.acknowledgment("Okay, wait.", during: answer))
+    precondition(VoiceConversation.acknowledgment("Okay", during: answer))
+    precondition(!VoiceConversation.acknowledgment(["Only after switching accounts.", "Okay"].joined(separator: "\n"), during: answer),
+                 "An acknowledgment tail after a substantive completed segment must keep the reply paused")
     chat.receive(.candidate)
     for name in ["first", "second"] {
 
@@ -7146,7 +7357,58 @@ func auditInterruptedChat(_ root: String) {
 }
 
 @available(macOS 26, *)
+func auditContinuousRecording(_ root: String) {
+    let limit = 32000 * 120
+    var input = Data()
+    let pattern = Data((0..<4096).map { (index: Int) -> UInt8 in UInt8((index * 37 + index / 251) % 256) })
+    while input.count < 2 * limit + 32000 { input.append(pattern) }
+    input = Data(input.prefix(2 * limit + 32000))
+    for (name, count, finish) in [("tail", input.count, "ended"), ("exact", limit, "ended"), ("two-exact", 2 * limit, "ended"),
+                                  ("manual", limit, "manual"), ("two-manual", 2 * limit, "manual"),
+                                  ("disconnected", limit, "disconnected"), ("two-disconnected", 2 * limit, "disconnected")] {
+        let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: URL(fileURLWithPath: root).appendingPathComponent(name + "/current.json"))
+        // No microphone or model warm-up is needed to exercise detector delivery.
+        chat.audio = ReviewAudio(); chat.state(.listening, "Listening")
+        chat.receive(.began)
+        chat.receive(.pcm(Data(input.prefix(limit - 640))))
+        let preview = chat.previewID
+        chat.receive(.pcm(input.subdata(in: (limit - 640)..<count)))
+        precondition(chat.phase == .recording && chat.rows.isEmpty, "A chunk boundary must not submit the utterance")
+        precondition(chat.previewID != nil && chat.previewID != preview && chat.previewText.isEmpty && !chat.previewPending,
+                     "A chunk boundary must invalidate the previous preview and its callback")
+        precondition(chat.recording == Data(input.prefix(count).suffix(count % limit)), "Keep every byte beyond the chunk boundary")
+        var expected = Data(input.prefix(count))
+        if name == "tail" {
+            let tail = Data([0x12, 0x34, 0x56, 0x78])
+            chat.receive(.pcm(tail)); expected.append(tail)
+            precondition(chat.recording == Data(expected.suffix(32004)), "Continue accepting PCM without another began event")
+        }
+        switch finish {
+        case "manual": chat.toggle()
+        case "disconnected": chat.voiceFailed("Fixture microphone disconnected")
+        default: chat.receive(.ended)
+        }
+        precondition(chat.recording == nil && chat.phase == .decoding,
+                     "\(name): an empty tail must finish the utterance while completed chunks transcribe")
+        ConversationPronunciation.queue.sync {}
+        let folder = ConversationPronunciation.folder(chat.selected)
+        let metadata = try! FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
+            .map { try! JSONSerialization.jsonObject(with: Data(contentsOf: $0)) as! [String:Any] }
+            .sorted { ($0["recorded_at"] as! Double) < ($1["recorded_at"] as! Double) }
+        let chunks = metadata.map { Data((try! Data(contentsOf: URL(fileURLWithPath: $0["path"] as! String))).dropFirst(44)) }
+        precondition(chunks.count == (expected.count + limit - 1) / limit, "An exact endpoint must not retain an empty clip")
+        precondition(chunks.allSatisfy { !$0.isEmpty && $0.count <= limit }, "Bound each recognition clip to two minutes")
+        precondition(chunks.reduce(into: Data()) { $0.append($1) } == expected, "Segmentation dropped, repeated or reordered PCM")
+        chat.stop("Done")
+        try! ConversationPronunciation.remove(chat.selected)
+    }
+    print("PASS continuous recording: byte-exact chunks, live tail and exact endpoints")
+}
+
+@available(macOS 26, *)
 func auditConversation(_ root: String) {
+    auditContinuousRecording(root)
 
     let cli = ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"]!
     let measured = "Use a ¼-inch bit and 5/16\" coils.", reading = ReaderVoice.spokenMeasurements(measured)
@@ -9444,4 +9706,288 @@ func auditSlideNarration(_ path: String) throws {
     precondition(circuit[1]["label"] as? String == "Capacitor 1 (1e-6 F)")
     print("PASS visual selectors, embedded highlights, restore, standalone points, clear and circuit IDs")
     print("PASS private slide preview, manual navigation, generated attachments, reload and hide")
+}
+
+func auditPhoneContinuity() {
+    let executable = ReaderVoice.auditExecutable
+    ReaderVoice.auditExecutable = URL(fileURLWithPath: "/usr/bin/false")
+    defer { ReaderVoice.auditExecutable = executable }
+    func pcm(_ frames: Int = 16000, rate: Double = 16000, value: Int16) -> AVAudioPCMBuffer {
+        let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: false)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(max(1, frames)))!
+        buffer.frameLength = AVAudioFrameCount(frames)
+        buffer.int16ChannelData![0].initialize(repeating: value, count: frames)
+        return buffer
+    }
+    func fetch(_ audio: ReviewAudio, _ generation: Int, _ received: Int, _ played: Int, window: Int? = 3000) -> [String: Any] {
+        var fields: [String: Any] = ["action":"exchange", "generation":generation, "received":received, "played":played]
+        fields["playbackMilliseconds"] = window
+        let request = try! JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: fields))
+        return try! audio.exchange(request, capture: false)
+    }
+    func samples(_ reply: [String: Any]) -> [Int16] {
+        guard let encoded = reply["pcm"] as? String else { return [] }
+        return Data(base64Encoded: encoded)!.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+    }
+    let first = pcm(value: 11), second = pcm(value: 22)
+    let audio = ReviewAudio(); audio.phoneSession = UUID()
+    audio.auditPhonePassages([("AA", first, true), ("BB", second, true)])
+    var finished: [String] = [], highlights: [String] = [], started = 0
+    audio.playbackStarted = { started += 1 }
+    audio.speak("AA", following: [("BB", false)], highlight: { highlights.append("A\($0.location)") }, finished: {
+        finished.append("A")
+        audio.speak("BB", highlight: { highlights.append("B\($0.location)") }, finished: { finished.append("B") })
+    })
+    let staleCallbacks = audio.auditPhoneCallbacks
+    let initial = fetch(audio, -1, 0, 0), generation = initial["generation"] as! Int
+    let initialPCM = samples(initial)
+    precondition(initial["offset"] as? Int == 0 && initialPCM == Array(repeating: 11, count: 16000) + Array(repeating: 22, count: 8000), "The first cellular packet must already contain adjacent-passage PCM")
+    precondition(initial["moreAudio"] as? Bool == true, "Adjacent PCM remaining in the reserve must trigger another exchange")
+    precondition(finished.isEmpty && highlights.isEmpty && started == 0, "Supplying audio must not advance heard state")
+    precondition(samples(fetch(audio, generation, 24000, 0)) == Array(repeating: 22, count: 8000))
+    precondition(samples(fetch(audio, generation, 0, 0)) == initialPCM, "Lost responses must retransmit the same ordered PCM across the boundary")
+    _ = fetch(audio, generation, 32000, 15999)
+    precondition(finished.isEmpty && highlights == ["A0", "A1"] && started == 1)
+    audio.pause()
+    precondition(fetch(audio, generation, 15999, 15999)["pcm"] == nil)
+    audio.resume()
+    let replay = fetch(audio, generation, 15999, 15999)
+    precondition(replay["offset"] as? Int == 15999 && samples(replay) == [11] + Array(repeating: 22, count: 16000), "Pause and resumption must preserve unheard frames from both passages")
+    let boundary = fetch(audio, generation, 32000, 16000)
+    precondition(boundary["generation"] as? Int == generation && finished == ["A"] && highlights == ["A0", "A1"])
+    precondition(fetch(audio, generation - 1, 32000, 32000)["pcm"] == nil && finished == ["A"], "A retired generation cannot acknowledge or mislabel the remaining stream")
+    staleCallbacks.0(); staleCallbacks.1()
+    precondition(finished == ["A"] && highlights == ["A0", "A1"], "Retired passage callbacks must not touch its successor")
+    _ = fetch(audio, generation, 32000, 20000)
+    precondition(highlights == ["A0", "A1", "B0"] && started == 2, "Following-passage highlights use its relative heard cursor")
+    _ = fetch(audio, generation, 32000, 31999)
+    precondition(finished == ["A"])
+    _ = fetch(audio, generation, 32000, 32000)
+    precondition(finished == ["A", "B"] && highlights == ["A0", "A1", "B0", "B1"])
+    audio.stop()
+
+    // Metadata arriving during playback must retain the current callbacks and
+    // any following PCM that has already reached the phone.
+    let refreshed = ReviewAudio(); refreshed.phoneSession = UUID()
+    refreshed.auditPhonePassages([("AA", first, true)])
+    var refreshFinished = 0, refreshWords = 0, refreshStarted = 0, refreshRendered: [String] = []
+    refreshed.playbackStarted = { refreshStarted += 1 }
+    refreshed.auditPhoneSynthesis = { text in refreshRendered.append(text); return second }
+    refreshed.speak("AA", highlight: { _ in refreshWords += 1 }, finished: { refreshFinished += 1 })
+    let refreshOpening = fetch(refreshed, -1, 0, 0), refreshGeneration = refreshOpening["generation"] as! Int
+    _ = fetch(refreshed, refreshGeneration, 16000, 1)
+    let refreshCallbacks = refreshed.auditPhoneCallbacks
+    refreshed.refreshPhoneFollowing([("BB", false)])
+    precondition(refreshRendered == ["BB"] && refreshFinished == 0)
+    refreshCallbacks.0(); refreshCallbacks.1()
+    let refreshPacket = fetch(refreshed, refreshGeneration, 16000, 1)
+    precondition(refreshPacket["generation"] as? Int == refreshGeneration && refreshPacket["offset"] as? Int == 16000 && samples(refreshPacket) == Array(repeating: 22, count: 16000))
+    refreshed.refreshPhoneFollowing([])
+    let refreshReplay = fetch(refreshed, refreshGeneration, 16000, 1)
+    precondition(samples(refreshReplay) == samples(refreshPacket), "Refreshing metadata cannot delete sent but unheard PCM")
+    _ = fetch(refreshed, refreshGeneration, 32000, 15999)
+    precondition(refreshWords == 2 && refreshStarted == 1 && refreshFinished == 0, "Metadata refresh must preserve word progress and heard-only completion")
+    _ = fetch(refreshed, refreshGeneration, 32000, 16000)
+    precondition(refreshFinished == 1)
+    refreshed.stop()
+
+    if #available(macOS 26, *) {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".phone-lookahead-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent("current.json"))
+        let published = ReviewAudio(); published.phoneSession = UUID(); chat.audio = published
+        let openingText = "The opening sentence is ready.", followingText = "The following sentence arrives later."
+        var publishedTexts: [String] = []
+        published.auditPhoneSynthesis = { text in publishedTexts.append(text); return text == openingText ? first : second }
+        func currentPassage() -> String {
+            let request = try! JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: ["action":"state", "session":published.phoneSession!.uuidString]))
+            return try! chat.phone(request)["passage"] as! String
+        }
+        chat.state(.thinking, "Thinking…")
+        chat.event(["TextDelta":["text":openingText + " More"]])
+        precondition(publishedTexts == [openingText] && currentPassage() == openingText)
+        let openingPacket = fetch(published, -1, 0, 0), publishedGeneration = openingPacket["generation"] as! Int
+        chat.event(["Message":["text":openingText + "\n\n" + followingText]])
+        precondition(publishedTexts == [openingText, followingText] && currentPassage() == openingText, "Publishing B while A plays must synthesize B before A is heard")
+        let followingPacket = fetch(published, publishedGeneration, 16000, 0)
+        precondition(followingPacket["generation"] as? Int == publishedGeneration && followingPacket["offset"] as? Int == 16000 && samples(followingPacket) == Array(repeating: 22, count: 16000))
+        precondition(currentPassage() == openingText, "Prefetching B must not finish A")
+        _ = fetch(published, publishedGeneration, 32000, 16000)
+        precondition(currentPassage() == followingText)
+        _ = fetch(published, publishedGeneration, 32000, 31999)
+        precondition(currentPassage() == followingText)
+        _ = fetch(published, publishedGeneration, 32000, 32000)
+        precondition(currentPassage().isEmpty && publishedTexts == [openingText, followingText], "Each passage must finish only when heard, without repeated synthesis")
+        chat.stop("Done")
+    }
+
+    // A single delayed acknowledgement can cover more than one passage, but
+    // pause/suspension still withhold completion until playback resumes.
+    for suspended in [false, true] {
+        let batched = ReviewAudio(); batched.phoneSession = UUID()
+        batched.auditPhonePassages([("AA", first, true), ("BB", second, true)])
+        var completed = 0
+        batched.speak("AA", following: [("BB", false)], highlight: { _ in }, finished: {
+            completed += 1
+            batched.speak("BB", highlight: { _ in }, finished: { completed += 1 })
+        })
+        let batchGeneration = fetch(batched, -1, 0, 0)["generation"] as! Int
+        _ = fetch(batched, batchGeneration, 24000, 0)
+        if suspended { batched.suspend() } else { batched.pause() }
+        let held = fetch(batched, batchGeneration, 32000, 32000)
+        precondition(completed == 0 && held["paused"] as? Bool == true && held["pcm"] == nil)
+        if suspended { batched.stop(); continue }
+        batched.resume()
+        _ = fetch(batched, batchGeneration, 32000, 32000)
+        precondition(completed == 2)
+        batched.stop()
+    }
+
+    let streaming = ReviewAudio(); streaming.phoneSession = UUID()
+    streaming.auditPhonePassages([("AA", first, false)])
+    var streamFinished = false
+    streaming.speak("AA", highlight: { _ in }, finished: { streamFinished = true })
+    let streamGeneration = fetch(streaming, -1, 0, 0)["generation"] as! Int
+    _ = fetch(streaming, streamGeneration, 16000, 16000)
+    precondition(!streamFinished, "Hearing currently rendered PCM cannot finish incomplete synthesis")
+    streaming.auditPhoneCompletePassage(0)
+    _ = fetch(streaming, streamGeneration, 16000, 16000)
+    precondition(streamFinished)
+    streaming.stop()
+
+    for rate in [16000.0, 24000.0] {
+        let waiting = ReviewAudio(); waiting.phoneSession = UUID()
+        waiting.auditPhonePassages([("AA", first, true), ("BB", pcm(Int(rate), rate: rate, value: 22), false)])
+        var ends = 0
+        waiting.speak("AA", following: [("BB", false)], highlight: { _ in }, finished: {
+            ends += 1
+            waiting.speak("BB", highlight: { _ in }, finished: { ends += 1 })
+        })
+        let opening = fetch(waiting, -1, 0, 0), oldGeneration = opening["generation"] as! Int
+        precondition(samples(opening) == Array(repeating: 11, count: 16000))
+        precondition(samples(fetch(waiting, oldGeneration, 16000, 8000)).isEmpty && ends == 0, "Pending next synthesis must not be skipped")
+        waiting.auditPhoneCompletePassage(1)
+        let prefetched = fetch(waiting, oldGeneration, 16000, 8000)
+        precondition(samples(prefetched).count == (rate == 16000 ? 16000 : 0), "Incompatible sample clocks must wait for the heard boundary")
+        let transition = fetch(waiting, oldGeneration, 16000, 16000)
+        let nextGeneration = transition["generation"] as! Int
+        precondition(ends == 1 && transition["rate"] as? Int == Int(rate))
+        precondition(nextGeneration == oldGeneration + (rate == 16000 ? 0 : 1))
+        precondition(transition["offset"] as? Int == (rate == 16000 ? 16000 : 0))
+        precondition(samples(transition) == Array(repeating: 22, count: Int(rate)))
+        if rate != 16000 {
+            _ = fetch(waiting, oldGeneration, 48000, 48000)
+            precondition(ends == 1, "Old-clock acknowledgements cannot finish the new clock")
+        }
+        _ = fetch(waiting, nextGeneration, rate == 16000 ? 32000 : Int(rate), rate == 16000 ? 32000 : Int(rate))
+        precondition(ends == 2)
+        waiting.stop()
+    }
+
+    // The next passage can remain unavailable even after the current one is heard.
+    for rate in [16000.0, 24000.0] {
+        let late = ReviewAudio(); late.phoneSession = UUID()
+        late.auditPhonePassages([("AA", first, true), ("BB", pcm(0, rate: rate, value: 22), false)])
+        var lateEnds = 0
+        late.speak("AA", following: [("BB", false)], highlight: { _ in }, finished: {
+            lateEnds += 1
+            late.speak("BB", highlight: { _ in }, finished: { lateEnds += 1 })
+        })
+        let lateGeneration = fetch(late, -1, 0, 0)["generation"] as! Int
+        let lateReply = fetch(late, lateGeneration, 16000, 16000)
+        precondition(lateEnds == 1 && lateReply["generation"] as? Int == lateGeneration && lateReply["pcm"] == nil)
+        late.auditPhoneCompletePassage(0, buffer: pcm(Int(rate), rate: rate, value: 22))
+        let ready = fetch(late, lateGeneration, 16000, 16000)
+        let nextGeneration = ready["generation"] as! Int
+        precondition(nextGeneration == lateGeneration + (rate == 16000 ? 0 : 1))
+        precondition(ready["offset"] as? Int == (rate == 16000 ? 16000 : 0) && samples(ready).count == Int(rate))
+        let end = rate == 16000 ? 32000 : Int(rate)
+        _ = fetch(late, nextGeneration, end, end)
+        precondition(lateEnds == 2)
+        late.stop()
+    }
+
+    // Shrinking the preview window may retire unsent synthesis, but not audio
+    // already supplied to the phone. Both cases retain the same ordered clock.
+    for supplied in [false, true] {
+        let changing = ReviewAudio(); changing.phoneSession = UUID()
+        changing.auditPhonePassages([("AA", first, true), ("BB", second, true), ("CC", pcm(value: 33), true)])
+        var changesFinished = 0
+        changing.speak("AA", following: [("BB", false), ("CC", false)], highlight: { _ in }, finished: {
+            changesFinished += 1
+            changing.speak("BB", highlight: { _ in }, finished: { changesFinished += 1 })
+        })
+        let changingGeneration = fetch(changing, -1, 0, 0)["generation"] as! Int
+        if supplied { _ = fetch(changing, changingGeneration, 24000, 0) }
+        let remaining = fetch(changing, changingGeneration, 24000, 16000)
+        precondition(changesFinished == 1 && remaining["generation"] as? Int == changingGeneration)
+        precondition(samples(remaining) == Array(repeating: 22, count: 8000) + (supplied ? Array(repeating: 33, count: 16000) : []))
+        precondition(changing.pronunciationVoices.count == (supplied ? 2 : 1))
+        changing.stop()
+    }
+
+    for legacy in [true, false] {
+        let cancelled = ReviewAudio(); cancelled.phoneSession = UUID()
+        cancelled.auditPhonePassages([("AA", first, true), ("BB", second, true)])
+        var cancellationsFinished = 0
+        cancelled.speak("AA", following: [("BB", false)], highlight: { _ in }, finished: { cancellationsFinished += 1 })
+        let callbacks = cancelled.auditPhoneCallbacks
+        let packet = fetch(cancelled, -1, 0, 0, window: legacy ? nil : 3000)
+        let oldGeneration = packet["generation"] as! Int
+        precondition(samples(packet).count == (legacy ? 8000 : 24000), "Legacy startup stays at 500 ms; cellular startup stays at 1500 ms")
+        if legacy { cancelled.stopPlayback() }
+        cancelled.auditPhonePassages([("CC", pcm(value: 33), true)])
+        cancelled.speak("CC", highlight: { _ in }, finished: { cancellationsFinished += 1 })
+        callbacks.0(); callbacks.1()
+        let replacement = fetch(cancelled, oldGeneration, 32000, 32000, window: legacy ? nil : 3000)
+        precondition(cancellationsFinished == 0 && replacement["generation"] as? Int != oldGeneration && replacement["offset"] as? Int == 0)
+        precondition(samples(replacement).allSatisfy { $0 == 33 } && samples(replacement).count == (legacy ? 8000 : 16000))
+        cancelled.stop()
+    }
+    for interruptAtStart in [false, true] {
+        let interrupted = ReviewAudio(); interrupted.phoneSession = UUID()
+        interrupted.auditPhonePassages([("AA", first, true)])
+        var words = 0, completions = 0
+        if interruptAtStart { interrupted.playbackStarted = { interrupted.stopPlayback() } }
+        interrupted.speak("AA", highlight: { _ in words += 1; interrupted.stopPlayback() }, finished: { completions += 1 })
+        let opening = fetch(interrupted, -1, 0, 0)
+        _ = fetch(interrupted, opening["generation"] as! Int, 16000, 16000)
+        precondition(words == (interruptAtStart ? 0 : 1) && completions == 0, "Callbacks that stop playback must prevent remaining highlights and completion")
+        interrupted.stop()
+    }
+
+    // Half-second sentences must maintain the reserve across 1.25-second
+    // exchanges without eagerly synthesizing the entire metadata preview.
+    let short = ReviewAudio(); short.phoneSession = UUID()
+    let texts = (1...65).map { String($0) }
+    var rendered: [String] = [], shortFinished = 0
+    short.auditPhoneSynthesis = { text in
+        rendered.append(text)
+        return pcm(8000, value: Int16(text)!)
+    }
+    func nextShort() {
+        guard shortFinished < texts.count else { return }
+        short.speak(texts[shortFinished], following: texts.dropFirst(shortFinished + 1).prefix(64).map { ($0, false) }, highlight: { _ in }, finished: {
+            shortFinished += 1; nextShort()
+        })
+    }
+    nextShort()
+    precondition(rendered == Array(texts.prefix(6)), "Synthesis must stop at three seconds of ready PCM")
+    let shortOpening = fetch(short, -1, 0, 0), shortGeneration = shortOpening["generation"] as! Int
+    var received = samples(shortOpening).count, played = 0
+    received += samples(fetch(short, shortGeneration, received, 0)).count
+    precondition(received == 48000 && shortFinished == 0 && rendered.count == 6)
+    for _ in 0..<12 {
+        precondition(received - played >= 20000, "Short passages starved between 1.25-second exchanges")
+        played += 20000
+        let reply = fetch(short, shortGeneration, received, played), frames = samples(reply)
+        precondition(reply["generation"] as? Int == shortGeneration && reply["offset"] as? Int == received)
+        precondition(frames == (received..<played + 48000).map { Int16($0 / 8000 + 1) }, "Short-passage refill lost or reordered PCM")
+        received += frames.count
+        precondition(received - played == 48000 && shortFinished == played / 8000)
+        let reserve = rendered.count * 8000 - played
+        precondition(reserve >= 48000 && reserve < 56000 && rendered.count < texts.count, "Lookahead must stay within one passage of three seconds")
+    }
+    short.stop()
+    print("PASS phone continuity: adjacent PCM, late published lookahead, heard completion/highlights, replay, pause/suspension, sample clocks, stale callbacks, legacy startup and bounded short-passage synthesis")
 }

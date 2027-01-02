@@ -30,6 +30,8 @@ let inputSequence=0,inputAccepted=0,inputOffset=0,inputBytes=0,inputRetries=0,in
 let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false,noDuplex=false,slowInput=false,blockedInput=false;
 let holdRemoteInput=false, pendingStart=false, lostStart=false;
 const startRequests=[];
+const startOptions=[];
+let keepRecording=false, maxInputBytes=131072, omitInputBytes=false, maxInputPacket=0;
 const remoteInputReplies=[];
 const inputPackets=new Map();
 let outputSent=0, maxPlaybackLead=0, exchangeRequests=0, playbackOnly=false, speechReady=false;
@@ -121,7 +123,10 @@ async function handler(req,res) {
     if('deferActions'in input)deferActions=input.deferActions;
     if('deferLifecycle'in input)deferLifecycle=input.deferLifecycle;
     if('holdSend'in input)holdSend=input.holdSend;
-    if(input.reset){replyControls=false;decoding=false;silentPlayback=false;pendingStart=false;lostStart=false;startRequests.length=0;}
+    if(input.reset){replyControls=false;decoding=false;silentPlayback=false;pendingStart=false;lostStart=false;startRequests.length=0;startOptions.length=0;keepRecording=false;maxInputBytes=131072;omitInputBytes=false;maxInputPacket=0;}
+    if('maxInputBytes'in input)maxInputBytes=input.maxInputBytes;
+    if('omitInputBytes'in input)omitInputBytes=input.omitInputBytes;
+    if(session&&input.heartbeatAge>=120&&!keepRecording){session=null;revision++;}
     if('decoding'in input){decoding=input.decoding;revision++;}
     if(input.reset){recordingWhileThinking=false;finishes=0;}
     if('recordingWhileThinking'in input){recordingWhileThinking=input.recordingWhileThinking;revision++;}
@@ -206,7 +211,7 @@ async function handler(req,res) {
     if(input.appendStreamingTableSelection){chats.get(selected).messages[0].text=readFileSync(resolve(root,'Tests/streaming-table-selection.md'),'utf8');revision++;}
     if(input.attachmentContent){chats.get(selected).messages=[{speaker:'You',text:'',files:[attachmentFile]}];revision++;}
     if(input.queuedAttachment){chats.get(selected).messages=[];chats.get(selected).queue=[{id:'88888888-8888-4888-8888-888888888888',text:'',files:[attachmentFile]}];revision++;}
-    return json({sendRequests,activeTurn:chats.get(selected).activeTurn,playbackOnly,spokenSends,finishes,firstInput:inputPackets.values().next().value?.toString('base64'),startRequests,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,uploadRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
+    return json({sendRequests,activeTurn:chats.get(selected).activeTurn,playbackOnly,spokenSends,finishes,firstInput:inputPackets.values().next().value?.toString('base64'),startRequests,startOptions,maxInputPacket,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,uploadRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if((req.url==='/test-profile' && req.socket.localPort===4787) || req.url==='/enroll') {
@@ -235,6 +240,7 @@ async function handler(req,res) {
   if(req.url!=='/api')return json({},404);
   if(offline)return json({},503);
   const p=JSON.parse(bytes), chat=chats.get(p.chat)||chats.get(selected);
+  if(p.action==='exchange'&&Buffer.byteLength(bytes)>256*1024)return json({},413);
   const action=['mute','pause','cancel','model','cancel_queued','resume_queue','allow','decline'].includes(p.action);
   const lifecycle=['list','open','new','stop','attachment'].includes(p.action);
   const deferred=action||lifecycle;
@@ -332,10 +338,10 @@ async function handler(req,res) {
       return reply({chat:selected});
     case 'open':selected=p.chat;revision++;return reply({chat:selected});
     case 'start':
-      startRequests.push(p.session);
+      startRequests.push(p.session);startOptions.push({session:p.session,keepRecording:p.keepRecording===true});
       if(pendingStart)return reply({pending:true});
-      if(session===p.session)return reply({chat:chat.id,playbackOnly,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
-      playbackOnly=p.playbackOnly===true;speechReady=false;session=p.session;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();if(lostStart){lostStart=false;res.destroy();return;}return reply({chat:chat.id,playbackOnly,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
+      if(session===p.session)return reply({chat:chat.id,playbackOnly,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:omitInputBytes?undefined:maxInputBytes});
+      playbackOnly=p.playbackOnly===true;speechReady=false;session=p.session;keepRecording=p.keepRecording===true;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;maxInputPacket=0;inputPackets.clear();if(lostStart){lostStart=false;res.destroy();return;}return reply({chat:chat.id,playbackOnly,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:omitInputBytes?undefined:maxInputBytes});
     case 'stop':
       if(session===p.session)session=null;return reply({});
     case 'mute':
@@ -360,6 +366,8 @@ async function handler(req,res) {
       if(p.pcm){
         if(slowInput)await new Promise(resolve=>setTimeout(resolve,350));
         const pcm=Buffer.from(p.pcm,'base64');
+        maxInputPacket=Math.max(maxInputPacket,pcm.length);
+        if(pcm.length>(omitInputBytes?16384:maxInputBytes))return json({status:'error',error:'Microphone packet exceeds negotiated limit.'});
         if(!Number.isSafeInteger(p.input)||p.input<1)return json({status:'error',error:'Invalid microphone sequence.'});
         const previous=inputPackets.get(p.input);
         if(previous){inputRetries++;if(!previous.equals(pcm)){inputMismatches++;return json({status:'error',error:'Microphone retry changed bytes.'});}}
@@ -379,10 +387,11 @@ async function handler(req,res) {
       if(silentPlayback)return reply({generation:2,paused:false,volume:1,input:inputAccepted});
       if(p.generation===1)played=Math.max(played,Math.min(outputSent,p.played??0));
       if(paused)return reply({generation:1,paused,volume:0.1,input:inputAccepted});
-      // Match the audited daemon contract: first500ms, later750ms, total500–1500ms.
-      const window=Math.min(1500,Math.max(500,p.playbackMilliseconds??500));
+      // Match phoneOutput: legacy starts at 500 ms; reserves above 1500 ms start at 1500 ms.
+      const window=Math.min(3000,Math.max(500,p.playbackMilliseconds??500));
       const offset=p.generation===1?Math.min(outputSent,Math.max(played,p.received??0)):0;
-      const count=Math.max(0,Math.min(offset===0?12000:18000,played+24*window-offset)), pcm=Buffer.alloc(count*2);
+      const packet=offset===0?(window>1500?1500:500):window;
+      const count=Math.max(0,Math.min(24*packet,played+24*window-offset)), pcm=Buffer.alloc(count*2);
       outputSent=Math.max(outputSent,offset+count);maxPlaybackLead=Math.max(maxPlaybackLead,offset+count-played);
       for(let i=0;i<count;i++)pcm.writeInt16LE(Math.round(Math.sin((offset+i)*2*Math.PI*220/24000)*100),i*2);
       const value={generation:1,paused,volume:0.1,offset,rate:24000,pcm:pcm.toString('base64'),input:inputAccepted};

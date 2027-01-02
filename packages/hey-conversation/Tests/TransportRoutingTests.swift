@@ -244,3 +244,85 @@ final class TransportRoutingTests: XCTestCase {
         }
     }
 }
+
+extension TransportRoutingTests {
+    @MainActor func testNativeVPNKeepsHeldVoiceRequestAcrossCellularHandover() async throws {
+        try await voiceHandover(udp: true, losesPath: false)
+    }
+
+    @MainActor func testNativeVPNRetriesHeldVoiceInputAfterPathLoss() async throws {
+        try await voiceHandover(udp: true, losesPath: true)
+    }
+
+    @MainActor func testWSSRetriesHeldVoiceInputAfterCellularHandover() async throws {
+        try await voiceHandover(udp: false, losesPath: false)
+    }
+
+    @MainActor private func voiceHandover(udp: Bool, losesPath: Bool) async throws {
+        _ = try await fixture(["reset": true, "localDown": true, "bridgeDown": udp])
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(try await fixtureProfile(udp: udp)); store.foreground(false)
+        do {
+            let transport = try XCTUnwrap(store.transport)
+            store.startVoice()
+            var status = try await fixture()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while (!store.voiceOn || (status["played"] as? Int ?? 0) == 0), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertEqual(transport.route, "Private tunnel")
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, 0)
+            let session = try XCTUnwrap(status["session"] as? String)
+            _ = try await fixture(["holdRemoteInput": true])
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            repeat {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            } while status["pendingRemoteInput"] as? Int != 1 && ContinuousClock.now < deadline
+            XCTAssertEqual(status["pendingRemoteInput"] as? Int, 1)
+            let accepted = try XCTUnwrap(status["inputAccepted"] as? Int)
+            let opens = try XCTUnwrap(status["bridgeOpens"] as? Int)
+            let held = try XCTUnwrap((status["playbackRequests"] as? [[String: Int]])?.last)
+            let received = try XCTUnwrap(held["received"])
+            XCTAssertEqual(held["input"], accepted)
+
+            if losesPath { transport.networkChanged(interfaces: [], cellular: false) }
+            transport.networkChanged(interfaces: [-1], cellular: true)
+            transport.networkChanged(interfaces: [-1], cellular: true)
+            if udp && !losesPath {
+                // A viable native UDP path follows routing without killing healthy requests.
+                try await Task.sleep(for: .milliseconds(200))
+                status = try await fixture()
+                XCTAssertEqual(status["inputRetries"] as? Int, 0)
+                XCTAssertEqual(status["inputAccepted"] as? Int, accepted)
+                XCTAssertEqual(status["pendingRemoteInput"] as? Int, 1)
+                _ = try await fixture(["releaseRemoteInput": true])
+            }
+            // The store owns retries; no test-side exchange may rescue the voice pump.
+            deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            repeat {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            } while ((status["played"] as? Int ?? 0) <= received || store.reconnecting) && ContinuousClock.now < deadline
+            XCTAssertEqual(status["session"] as? String, session)
+            XCTAssertEqual((status["startRequests"] as? [String])?.count, 1)
+            XCTAssertEqual(status["pendingRemoteInput"] as? Int, udp && !losesPath ? 0 : 1)
+            XCTAssertEqual(status["inputRetries"] as? Int, udp && !losesPath ? 0 : 1,
+                           "Retired requests must retry the accepted packet exactly once with its original identity.")
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+            XCTAssertGreaterThan(status["inputAccepted"] as? Int ?? 0, accepted)
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, received,
+                                 "Playback must advance beyond everything buffered before handover.")
+            XCTAssertEqual(status["bridgeOpens"] as? Int, udp ? 0 : opens + 1)
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertFalse(store.reconnecting)
+            XCTAssertTrue(store.notice.isEmpty, store.notice)
+            XCTAssertEqual(transport.route, "Private tunnel")
+        } catch {
+            _ = try? await fixture(["releaseRemoteInput": true])
+            await store.disconnect()
+            throw error
+        }
+        _ = try await fixture(["releaseRemoteInput": true])
+        await store.disconnect()
+    }
+}

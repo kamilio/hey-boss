@@ -323,9 +323,9 @@ final class Transport {
             if !interfaces.isEmpty, !cellular { startLocalProbe() }
             return
         }
-        if networkInterfaces != nil {
-            // The old WebSocket can remain alive after its interface disappears.
-            // Return control to callers without replaying any pending POST.
+        if networkInterfaces != nil, connection.remote?.vpn == nil || interfaces.isEmpty {
+            // WSS can remain alive on a vanished interface. Healthy native UDP
+            // follows NWConnection routing; retire it only when the path is lost.
             tunnel?.close(); tunnel = nil
         }
         networkInterfaces = interfaces

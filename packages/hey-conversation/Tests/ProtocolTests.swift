@@ -184,7 +184,7 @@ final class ProtocolTests: XCTestCase {
             return transport
         } catch { transport.close(); throw error }
     }
-    private func fixture(_ fields: [String: Bool] = [:]) async throws -> [String: Any] {
+    private func fixture(_ fields: [String: Any] = [:]) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: fields)
@@ -615,6 +615,32 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(saved.drafts["old-chat"], "Keep my draft")
         XCTAssertNil(saved.messages)
     }
+    @MainActor func testMaximumSlashHeavyMicrophonePacketFitsHTTPBodyLimit() async throws {
+        for remote in [false, true] {
+            _ = try await fixture(["reset": true])
+            var connection = try Connection.profile(await fixtureProfile())
+            if remote { connection.remote?.local_url = nil }
+            let transport = Transport(connection)
+            defer { transport.close() }
+            let state = try await transport.api(["action": "state"])
+            let chat = try XCTUnwrap(state["chat"] as? String), session = UUID().uuidString
+            let ready = try await transport.api(["action": "start", "chat": chat, "session": session, "duplex": true])
+            let maximum = try XCTUnwrap(ready["inputBytes"] as? Int)
+            XCTAssertEqual(maximum, 131072)
+            // Escaping the base64 slashes would exceed the fixture's 256 KiB HTTP cap.
+            let pcm = Data(repeating: 0xff, count: maximum)
+            let reply = try await transport.api(["action": "exchange", "chat": chat, "session": session,
+                "input": 1, "pcm": pcm.base64EncodedString(), "generation": 1, "played": 0, "received": 0])
+            XCTAssertEqual(reply["input"] as? Int, 1)
+            XCTAssertEqual(transport.route, remote ? "Private tunnel" : "Wi-Fi")
+            let status = try await fixture()
+            XCTAssertEqual(status["inputBytes"] as? Int, maximum)
+            XCTAssertEqual(status["maxInputPacket"] as? Int, maximum)
+            let received = try XCTUnwrap(status["firstInput"] as? String)
+            XCTAssertEqual(Data(base64Encoded: received), pcm)
+            _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
+        }
+    }
     @MainActor func testNegotiatedPacketsDrainBacklogOverSlowConnectionWithoutDuplicateAudio() async throws {
         _ = try await fixture(["reset": true, "slowInput": true, "lostInput": true])
         let transport = try await pairedTransport()
@@ -623,7 +649,7 @@ final class ProtocolTests: XCTestCase {
         let chat = try XCTUnwrap(state["chat"] as? String), session = UUID().uuidString
         let ready = try await transport.api(["action": "start", "chat": chat, "session": session, "duplex": true])
         let maximum = try XCTUnwrap(ready["inputBytes"] as? Int)
-        XCTAssertEqual(maximum, 32768)
+        XCTAssertEqual(maximum, 131072)
         let capture = MicrophoneBuffer()
         var captured = Data(repeating: 1, count: 192000), delivered = Data()
         capture.append(captured)
@@ -1137,16 +1163,16 @@ final class ProtocolTests: XCTestCase {
         let legacy = try await frames(first, 0, nil)
         let second = try await frames(first, 0, 1500)
         let capped = try await frames(first + second, 0, Int.max)
-        let full = try await frames(first + second + capped, 0, 1500)
-        let advanced = try await frames(first + second + capped, 4800, 1500)
-        XCTAssertEqual(first, 12000, "The first response remains 500 ms")
+        let full = try await frames(first + second + capped, 0, 3000)
+        let advanced = try await frames(first + second + capped, 4800, 3000)
+        XCTAssertEqual(first, 12000, "A 1500 ms window retains the legacy 500 ms first packet")
         XCTAssertEqual(legacy, 0, "Clients without negotiation retain their 500 ms window")
-        XCTAssertEqual(second, 18000, "Later packets are at most 750 ms")
-        XCTAssertEqual(capped, 6000)
+        XCTAssertEqual(second, 24000, "Later packets fill the negotiated reserve")
+        XCTAssertEqual(capped, 36000, "Larger requests remain bounded by the three-second reserve")
         XCTAssertEqual(full, 0, "Receiving does not acknowledge hearing")
         XCTAssertEqual(advanced, 4800, "Only played frames make room for more output")
         let status = try await fixture()
-        XCTAssertEqual(status["maxPlaybackLead"] as? Int, 36000)
+        XCTAssertEqual(status["maxPlaybackLead"] as? Int, 72000)
         _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
     }
     @MainActor func testNativePlaybackReserveAndRetryUseCurrentHeardPositions() async throws {
@@ -1176,11 +1202,11 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(retried["received"], original["received"], "A lost reply must not discard output that was already buffered")
         XCTAssertGreaterThan(retried["received"] ?? 0, retried["played"] ?? 0, "The playback reserve should survive a brief retry")
         for request in requests {
-            XCTAssertEqual(request["window"], 1500)
+            XCTAssertEqual(request["window"], 3000)
             XCTAssertGreaterThanOrEqual(request["received"] ?? -1, request["played"] ?? 0)
-            XCTAssertLessThanOrEqual((request["received"] ?? 0) - (request["played"] ?? 0), 36000)
+            XCTAssertLessThanOrEqual((request["received"] ?? 0) - (request["played"] ?? 0), 72000)
         }
-        XCTAssertLessThanOrEqual(status["maxPlaybackLead"] as? Int ?? Int.max, 36000)
+        XCTAssertLessThanOrEqual(status["maxPlaybackLead"] as? Int ?? Int.max, 72000)
         XCTAssertEqual(status["inputMismatches"] as? Int, 0)
         XCTAssertTrue(store.voiceOn, store.notice)
         XCTAssertFalse(store.reconnecting)
@@ -1769,4 +1795,101 @@ extension ProtocolTests {
         XCTAssertEqual(store.saved.chat, first)
         XCTAssertEqual(store.draft, "First chat draft")
     }
+}
+
+extension ProtocolTests {
+    @MainActor func testPlaybackInitialPacketRespectsNegotiatedWindow() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport()
+        defer { transport.close() }
+        let state = try await transport.api(["action": "state"])
+        let chat = try XCTUnwrap(state["chat"] as? String)
+        for (window, expected) in [(nil, 12000), (500, 12000), (1500, 12000), (1501, 36000), (3000, 36000), (Int.max, 36000)] as [(Int?, Int)] {
+            let session = UUID().uuidString
+            _ = try await transport.api(["action": "start", "chat": chat, "session": session])
+            var fields: [String: Any] = ["action": "exchange", "chat": chat, "session": session,
+                "generation": 0, "played": 0, "received": 0]
+            fields["playbackMilliseconds"] = window
+            let reply = try await transport.api(fields)
+            XCTAssertEqual(reply["offset"] as? Int, 0)
+            let pcm = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(reply["pcm"] as? String)))
+            XCTAssertEqual(pcm.count / 2, expected, "Unexpected initial packet for window \(String(describing: window)).")
+            _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
+        }
+    }
+
+    @MainActor func testWatchdogExpiresUnpreservedRecordingAfterTwoMinutes() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport()
+        defer { transport.close() }
+        let state = try await transport.api(["action": "state"])
+        let chat = try XCTUnwrap(state["chat"] as? String), session = UUID().uuidString
+        _ = try await transport.api(["action": "start", "chat": chat, "session": session, "duplex": true])
+        var status = try await fixture(["heartbeatAge": 119])
+        XCTAssertEqual(status["session"] as? String, session)
+        XCTAssertEqual((status["startOptions"] as? [[String: Any]])?.last?["keepRecording"] as? Bool, false)
+        status = try await fixture(["heartbeatAge": 121])
+        XCTAssertTrue(status["session"] is NSNull)
+        let ended = try await transport.api(["action": "exchange", "chat": chat, "session": session])
+        XCTAssertEqual(ended["ended"] as? Bool, true)
+    }
+
+    @MainActor func testNativeVoicePreservesSessionAndPlaysNewAudioAfterWatchdogGap() async throws {
+        _ = try await fixture(["reset": true, "localDown": true, "bridgeDown": true])
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(try await fixtureProfile(udp: true)); store.foreground(false)
+        do {
+            store.startVoice()
+            var status = try await fixture()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while (!store.voiceOn || (status["played"] as? Int ?? 0) == 0), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            let session = try XCTUnwrap(status["session"] as? String)
+            let starts = try XCTUnwrap(status["startOptions"] as? [[String: Any]])
+            XCTAssertEqual(starts.count, 1)
+            XCTAssertEqual(starts.first?["keepRecording"] as? Bool, true,
+                           "Actual native startup must preserve server audio across a long gap.")
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, 0)
+            status = try await fixture(["offline": true])
+            let played = try XCTUnwrap(status["played"] as? Int)
+            let input = try XCTUnwrap(status["inputBytes"] as? Int)
+            let received = try XCTUnwrap((status["playbackRequests"] as? [[String: Int]])?.last?["received"])
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while !store.reconnecting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(store.reconnecting)
+            for age in [119, 121] {
+                status = try await fixture(["heartbeatAge": age])
+                XCTAssertEqual(status["session"] as? String, session)
+                XCTAssertEqual(status["played"] as? Int, played)
+                XCTAssertEqual(status["inputBytes"] as? Int, input)
+                XCTAssertTrue(store.voiceOn)
+            }
+            _ = try await fixture(["offline": false])
+            deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            repeat {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            } while (store.reconnecting || (status["played"] as? Int ?? 0) <= received || (status["inputBytes"] as? Int ?? 0) <= input) && ContinuousClock.now < deadline
+            XCTAssertEqual(status["session"] as? String, session)
+            XCTAssertEqual((status["startRequests"] as? [String])?.count, 1, "Recovery must retain the original session.")
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, received,
+                                 "Playback must advance beyond audio buffered before the outage.")
+            XCTAssertGreaterThan(status["inputBytes"] as? Int ?? 0, input)
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+            XCTAssertEqual(status["bridgeOpens"] as? Int, 0, "Native voice recovery must work with the WSS bridge unavailable.")
+            let requests = try XCTUnwrap(status["playbackRequests"] as? [[String: Int]])
+            XCTAssertFalse(requests.isEmpty)
+            XCTAssertTrue(requests.allSatisfy { $0["window"] == 3000 })
+            XCTAssertGreaterThan(status["maxPlaybackLead"] as? Int ?? 0, 36000)
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertFalse(store.reconnecting)
+        } catch {
+            _ = try? await fixture(["offline": false])
+            await store.disconnect()
+            throw error
+        }
+        await store.disconnect()
+    }
+
 }

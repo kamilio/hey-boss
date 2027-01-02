@@ -11,13 +11,143 @@ final class VoiceLifecycleTests: XCTestCase {
         release.wait()
     }
 
-    private func fixture(_ fields: [String: Bool] = [:]) async throws -> [String: Any] {
+    private func fixture(_ fields: [String: Any] = [:]) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: fields)
         let (data, response) = try await URLSession.shared.data(for: request)
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    @MainActor func testLiveVoicePreservesSessionAndPlaybackAcrossWatchdog() async throws {
+        _ = try await fixture(["reset": true])
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(try await fixtureProfile()); store.foreground(false)
+        do {
+            store.startVoice()
+            var status = try await fixture()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while (status["played"] as? Int ?? 0) == 0, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            let session = try XCTUnwrap(status["session"] as? String)
+            let starts = try XCTUnwrap(status["startOptions"] as? [[String: Any]])
+            XCTAssertEqual(starts.count, 1)
+            XCTAssertEqual(starts.first?["keepRecording"] as? Bool, true)
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, 0)
+
+            status = try await fixture(["offline": true])
+            let played = try XCTUnwrap(status["played"] as? Int)
+            let input = try XCTUnwrap(status["inputBytes"] as? Int)
+            let accepted = try XCTUnwrap(status["inputAccepted"] as? Int)
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while !store.reconnecting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(store.reconnecting)
+            for age in [119, 121] {
+                status = try await fixture(["heartbeatAge": age])
+                XCTAssertEqual(status["session"] as? String, session)
+                XCTAssertEqual(status["played"] as? Int, played)
+                XCTAssertEqual(status["inputAccepted"] as? Int, accepted)
+                XCTAssertTrue(store.voiceOn)
+            }
+            _ = try await fixture(["offline": false])
+            deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            repeat {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            } while (store.reconnecting || (status["played"] as? Int ?? 0) <= played || (status["inputBytes"] as? Int ?? 0) <= input) && ContinuousClock.now < deadline
+            XCTAssertEqual(status["session"] as? String, session)
+            XCTAssertEqual((status["startOptions"] as? [Any])?.count, 1, "Recovery must resume the original session.")
+            XCTAssertGreaterThan(status["played"] as? Int ?? 0, played, "Recovery must report audio actually played.")
+            XCTAssertGreaterThan(status["inputBytes"] as? Int ?? 0, input)
+            let requests = try XCTUnwrap(status["playbackRequests"] as? [[String: Int]])
+            XCTAssertFalse(requests.isEmpty)
+            XCTAssertTrue(requests.allSatisfy { $0["window"] == 3000 })
+            XCTAssertLessThanOrEqual(status["maxPlaybackLead"] as? Int ?? Int.max, 72000)
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertFalse(store.reconnecting)
+            XCTAssertTrue(store.notice.isEmpty, store.notice)
+        } catch {
+            _ = try? await fixture(["offline": false])
+            await store.disconnect(); throw error
+        }
+        await store.disconnect()
+    }
+
+    @MainActor func testVoiceStartupUsesNegotiatedInputSizeAndLegacyFallback() async throws {
+        for (limit, omitted) in [(131072, false), (32768, false), (16384, true)] {
+            _ = try await fixture(["reset": true, "pendingStart": true, "maxInputBytes": limit, "omitInputBytes": omitted])
+            let store = ConversationStore()
+            await store.disconnect(); await store.connect(try await fixtureProfile()); store.foreground(false)
+            do {
+                store.startVoice()
+                var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                while !store.captureRunning, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+                let microphone = try XCTUnwrap(store.microphone)
+                microphone.append(Data(repeating: 0, count: 262144))
+                _ = try await fixture(["pendingStart": false])
+                var status = try await fixture()
+                deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while (status["maxInputPacket"] as? Int ?? 0) < limit, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+                }
+                XCTAssertTrue(store.voiceOn, store.notice)
+                XCTAssertEqual(status["maxInputPacket"] as? Int, limit)
+                XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+            } catch {
+                _ = try? await fixture(["pendingStart": false])
+                await store.disconnect(); throw error
+            }
+            await store.disconnect()
+        }
+    }
+
+    @MainActor func testOfflineCaptureLimitKeepsPausedTitleUntilBufferedSpeechDrains() async throws {
+        _ = try await fixture(["reset": true])
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(try await fixtureProfile()); store.foreground(false)
+        do {
+            store.startVoice()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            let microphone = try XCTUnwrap(store.microphone)
+            _ = try await fixture(["offline": true])
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while !store.reconnecting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            microphone.append(Data(repeating: 0, count: 7_680_004))
+            deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while store.voiceTitle != "Microphone paused", ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(microphone.captureLimitReached)
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertEqual(store.voiceTitle, "Microphone paused")
+            XCTAssertTrue(store.notice.contains("offline recording limit"))
+            store.notice = ""
+            await store.refresh()
+            XCTAssertEqual(store.voiceTitle, "Microphone paused", "Clearing a notice must not hide the capture pause.")
+            let buffered = microphone.queuedBytes
+            microphone.append(Data(repeating: 0, count: 4))
+            XCTAssertEqual(microphone.queuedBytes, buffered)
+
+            _ = try await fixture(["offline": false])
+            deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while (microphone.captureLimitReached || store.notice != "Buffered speech sent. Microphone resumed."), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertFalse(microphone.captureLimitReached)
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertNotEqual(store.voiceTitle, "Microphone paused")
+            XCTAssertEqual(store.notice, "Buffered speech sent. Microphone resumed.")
+            let status = try await fixture()
+            XCTAssertGreaterThanOrEqual(status["inputBytes"] as? Int ?? 0, 7_680_004)
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+        } catch {
+            _ = try? await fixture(["offline": false])
+            await store.disconnect(); throw error
+        }
+        await store.disconnect()
     }
 
     @MainActor func testQuietFinishesStuckRecordingOnceAndKeepsCallOpen() async throws {

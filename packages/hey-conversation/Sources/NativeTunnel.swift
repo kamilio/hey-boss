@@ -62,6 +62,12 @@ final class NativeTunnel {
             default: break
             }
         }
+        udp?.viabilityUpdateHandler = { [weak self] viable in
+            guard !viable else { return }
+            // A ready UDP connection can lose its route without entering .failed.
+            // Fail pending requests; their callers decide whether they may retry.
+            Task { @MainActor in self?.recordFailure(URLError(.networkConnectionLost), stage: .udp_viability_lost) }
+        }
         udp?.start(queue: .global(qos: .userInitiated))
         socket?.resume()
         receiving = Task { [weak self] in
@@ -163,7 +169,8 @@ final class NativeTunnel {
             diagnostics.record(.request_complete, status: response.0)
             return response
         } catch {
-            diagnostics.record(.request_failed, error: error)
+            // Stored tunnel failures were already recorded under their original stage.
+            if failure == nil { diagnostics.record(.request_failed, error: error) }
             throw error
         }
     }

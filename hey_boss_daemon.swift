@@ -8224,6 +8224,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     let inputSince = OSAllocatedUnfairLock(initialState: UInt64(0))
     func acceptsInput(at hostTime: UInt64) -> Bool { inputSince.withLock { hostTime >= $0 } }
     func muteInput(_ muted: Bool) {
+        if muted { discardPhoneInput() }
         inputSince.withLock { $0 = mach_absolute_time() }
         reference.withLock { $0.muted = muted }
         if tapped, engine.inputNode.isVoiceProcessingEnabled { engine.inputNode.isVoiceProcessingInputMuted = muted }
@@ -8256,7 +8257,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     var phoneDuplex = false
     var phoneKeepRecording = false
     var playbackOnly = false
-    static let phoneInputBytes = 32768
+    static let phoneInputBytes = 131072
     private var phoneActivity: NSObjectProtocol?
     private var phoneHeartbeat = ProcessInfo.processInfo.systemUptime
     var canHearProgress: Bool { phoneSession == nil || ProcessInfo.processInfo.systemUptime - phoneHeartbeat < 3 }
@@ -8264,7 +8265,11 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     private var phoneGeneration = 0
     private var phonePlayed = 0
     private var phoneSent = 0
+    private var phoneBase = 0, phoneRevision = 0
+    private var phoneRate: Double?
     private var phoneInputSequence = 0, phoneInputOffset = 0, phoneInputAcknowledged = 0
+    private var phoneInputPending: Data?
+    private var phoneInputWritable: DispatchSourceWrite?
     #if HEY_BOSS_AUDIT
     func auditPhoneInput(_ writer: FileHandle) { detectorInput.withLock { $0 = writer } }
     var auditPhoneActive: Bool { phoneActivity != nil }
@@ -8276,6 +8281,24 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         phonePassage = Passage("", pronunciation: false)
         phonePassage?.append(buffer)
     }
+    func auditPhonePassages(_ items: [(String, AVAudioPCMBuffer, Bool)]) {
+        passages = items.map { text, buffer, complete in
+            let passage = Passage(text, pronunciation: false)
+            if buffer.frameLength > 0 { passage.append(buffer) }
+            passage.complete = complete
+            passage.words = [(0, NSRange(location: 0, length: 1)), (Int(buffer.frameLength) / 2, NSRange(location: 1, length: 1))]
+            return passage
+        }
+        rendering = passages.first(where: { !$0.complete })
+    }
+    func auditPhoneCompletePassage(_ index: Int, buffer: AVAudioPCMBuffer? = nil) {
+        if let buffer { passages[index].append(buffer) }
+        passages[index].complete = true
+        if rendering === passages[index] { rendering = nil }
+        passages[index].deliver?(nil)
+    }
+    var auditPhoneCallbacks: (() -> Void, () -> Void) { (phoneProgress ?? {}, phoneFinish ?? {}) }
+    var auditPhoneSynthesis: ((String) -> AVAudioPCMBuffer)?
     #endif
     private var phonePassage: Passage?
     private var phoneFinish: (() -> Void)?
@@ -8310,85 +8333,142 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
             failed("Phone disconnected. Start voice again to reconnect.")
         }
     }
+    private func discardPhoneInput() {
+        if phoneInputPending != nil { phoneInputAcknowledged = phoneInputSequence }
+        phoneInputPending = nil; phoneInputOffset = 0
+        phoneInputWritable?.cancel(); phoneInputWritable = nil
+    }
+    private func writePhoneInput(_ bytes: Data, offset: Int) throws -> Int {
+        let written = detectorInput.withLock { writer -> Int in
+            guard let writer else { return -1 }
+            return bytes.withUnsafeBytes { raw in
+                var count = 0
+                while offset + count < bytes.count {
+                    // Atomic, nonblocking writes never split a microphone frame.
+                    let size = min(Int(PIPE_BUF), bytes.count - offset - count)
+                    let next = Darwin.write(writer.fileDescriptor, raw.baseAddress! + offset + count, size)
+                    if next < 0 && (errno == EAGAIN || errno == EINTR) { break }
+                    guard next == size else { return -1 }
+                    count += next
+                }
+                return count
+            }
+        }
+        guard written >= 0 else { throw StorageError(description: "Microphone stream interrupted.") }
+        bytes.subdata(in: offset..<offset + written).withUnsafeBytes { raw in
+            let samples = raw.bindMemory(to: Int16.self)
+            if phoneDuplex { let pcm = Array(samples); reference.withLock { $0.archive?.append(pcm) } }
+            else { _ = microphoneFrame(samples) }
+        }
+        return written
+    }
+    private func drainPhoneInput() throws {
+        guard let bytes = phoneInputPending else { return }
+        phoneInputOffset += try writePhoneInput(bytes, offset: phoneInputOffset)
+        if phoneInputOffset == bytes.count {
+            discardPhoneInput()
+        } else if phoneInputWritable == nil {
+            // A packet can exceed pipe capacity. Keep only this packet and drain
+            // on readiness between exchanges, on the same queue as phone state.
+            let descriptor = detectorInput.withLock { $0.map { dup($0.fileDescriptor) } ?? -1 }
+            guard descriptor >= 0 else { throw StorageError(description: "Microphone stream interrupted.") }
+            let source = DispatchSource.makeWriteSource(fileDescriptor: descriptor, queue: .main)
+            source.setCancelHandler { Darwin.close(descriptor) }
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                do { try self.drainPhoneInput() }
+                catch {
+                    self.phoneInputWritable?.cancel(); self.phoneInputWritable = nil
+                    self.failed("Microphone stream interrupted.")
+                }
+            }
+            phoneInputWritable = source
+            source.resume()
+        }
+    }
     func exchange(_ request: PhoneRequest, capture: Bool = true) throws -> [String: Any] {
         guard !stopped else { throw StorageError(description: "Voice session ended.") }
         guard !playbackOnly || request.pcm == nil else { throw StorageError(description: "Spoken replies do not accept microphone audio.") }
         phoneConnected()
+        if !capture || suspended || inputMuted { discardPhoneInput() }
         if let encoded = request.pcm {
             guard let bytes = Data(base64Encoded: encoded), bytes.count <= Self.phoneInputBytes, bytes.count % (phoneDuplex ? 4 : 2) == 0 else {
                 throw StorageError(description: "Invalid microphone audio.")
             }
             if let sequence = request.input {
                 guard sequence > 0 else { throw StorageError(description: "Invalid microphone sequence.") }
-                if sequence > phoneInputSequence { phoneInputSequence = sequence; phoneInputOffset = 0 }
-            }
-            let fresh = request.input == nil || (request.input == phoneInputSequence && phoneInputAcknowledged < phoneInputSequence)
-            if fresh && capture && !suspended && !inputMuted && !bytes.isEmpty {
-                let offset = request.input == nil ? 0 : phoneInputOffset
-                guard offset <= bytes.count else { throw StorageError(description: "Invalid microphone retry.") }
-                let written = detectorInput.withLock { writer -> Int in
-                    guard let writer else { return -1 }
-                    return bytes.withUnsafeBytes { raw in
-                        var count = 0
-                        while offset + count < bytes.count {
-                            // Atomic pipe writes prevent a partial frame on backpressure.
-                            let size = min(Int(PIPE_BUF), bytes.count - offset - count)
-                            let next = Darwin.write(writer.fileDescriptor, raw.baseAddress! + offset + count, size)
-                            if next < 0 && (errno == EAGAIN || errno == EINTR) { break }
-                            guard next == size else { return -1 }
-                            count += next
-                        }
-                        return count
-                    }
+                if sequence > phoneInputSequence && phoneInputPending == nil {
+                    phoneInputSequence = sequence
+                    if capture && !suspended && !inputMuted && !bytes.isEmpty { phoneInputPending = bytes }
+                    else { phoneInputAcknowledged = sequence }
                 }
-                guard written >= 0 else { throw StorageError(description: "Microphone stream interrupted.") }
-                if request.input != nil { phoneInputOffset += written }
-                else if written != bytes.count { throw StorageError(description: "Microphone stream interrupted.") }
-                bytes.subdata(in: offset..<offset + written).withUnsafeBytes { raw in
-                    let samples = raw.bindMemory(to: Int16.self)
-                    if phoneDuplex { let pcm = Array(samples); reference.withLock { $0.archive?.append(pcm) } }
-                    else { _ = microphoneFrame(samples) }
+                if sequence == phoneInputSequence, let pending = phoneInputPending {
+                    guard pending == bytes else { throw StorageError(description: "Invalid microphone retry.") }
+                    try drainPhoneInput()
                 }
-                if request.input != nil && phoneInputOffset == bytes.count { phoneInputAcknowledged = phoneInputSequence }
-            } else if fresh && request.input != nil {
-                // Muting or changing chats intentionally discards old capture.
-                phoneInputAcknowledged = phoneInputSequence
+                // A newer sequence waits until the retained packet is complete.
+            } else if phoneInputPending == nil && capture && !suspended && !inputMuted && !bytes.isEmpty {
+                guard try writePhoneInput(bytes, offset: 0) == bytes.count else {
+                    throw StorageError(description: "Microphone stream interrupted.")
+                }
             }
         }
         audioPending = false
         if request.generation == phoneGeneration {
             phonePlayed = max(phonePlayed, min(phoneSent, request.played ?? 0))
-            phoneProgress?()
-            if let passage = phonePassage, passage.complete && phonePlayed >= passage.frames { phoneFinish?() }
+            while let passage = phonePassage, !paused, !suspended {
+                phoneProgress?()
+                guard phonePassage === passage, passage.complete, phonePlayed >= phoneBase + passage.frames, let finish = phoneFinish else { break }
+                let generation = phoneGeneration
+                finish()
+                if phoneGeneration != generation || phonePassage === passage { break }
+            }
         }
+        if let rate = phonePassage?.buffers.first?.format.sampleRate {
+            if let phoneRate, phoneRate != rate {
+                // Different sample clocks start only after the preceding passage is heard.
+                phoneGeneration += 1; phoneBase = 0; phonePlayed = 0; phoneSent = 0
+            }
+            phoneRate = rate
+        }
+        renderNextPassage()
         var result: [String: Any] = ["generation":phoneGeneration, "paused":paused || suspended, "volume":player.volume, "input":phoneInputAcknowledged]
         guard let passage = phonePassage, !paused, !suspended else { return result }
+        // Released, heard prefixes cannot be replayed into a retired generation.
+        if request.generation != phoneGeneration && phoneBase > 0 { return result }
         let start = request.generation == phoneGeneration ? min(phoneSent, max(phonePlayed, request.received ?? 0)) : 0
-        // Keep the first response small, then fill the negotiated reserve in one
-        // exchange so packet capacity can keep up with slower round trips.
-        let window = min(1500, max(500, request.playbackMilliseconds ?? 500))
-        var offset = 0, bytes = Data()
-        for buffer in passage.buffers {
-            let rate = Int(buffer.format.sampleRate)
-            let end = offset + Int(buffer.frameLength)
-            defer { offset = end }
-            let from = max(0, start - offset)
-            let limit = min(phonePlayed + rate * window / 1000, start + rate * (start == 0 ? 500 : window) / 1000)
-            let count = min(end - offset - from, limit - max(start, offset))
-            if count <= 0 { if end <= start { continue }; break }
-            if let samples = buffer.floatChannelData {
-                let pcm = (from..<from+count).map { Int16(max(-1, min(1, samples[0][$0])) * 32767) }
-                pcm.withUnsafeBytes { bytes.append(contentsOf: $0) }
-            } else if let samples = buffer.int16ChannelData {
-                bytes.append(Data(bytes: samples[0] + from, count: count * 2))
-            } else { throw StorageError(description: "Unsupported reply audio format.") }
-            result["rate"] = rate
+        // Cellular reserves start with 1500 ms; legacy clients retain 500 ms.
+        let window = min(3000, max(500, request.playbackMilliseconds ?? 500))
+        var offset = phoneBase, available = phoneBase, bytes = Data()
+        let queue = passages.first === passage ? passages : [passage]
+        for next in queue {
+            // Do not skip pending synthesis or join incompatible sample clocks.
+            if next !== passage && (!next.complete || next.buffers.isEmpty) { break }
+            guard next.buffers.allSatisfy({ $0.format.sampleRate == phoneRate }) else { break }
+            available += next.frames
+            for buffer in next.buffers {
+                let rate = Int(buffer.format.sampleRate)
+                let end = offset + Int(buffer.frameLength)
+                defer { offset = end }
+                let from = max(0, start - offset)
+                let limit = min(phonePlayed + rate * window / 1000, start + rate * (start == 0 ? (window > 1500 ? 1500 : 500) : window) / 1000)
+                let count = min(end - offset - from, limit - max(start, offset))
+                if count <= 0 { continue }
+                if let samples = buffer.floatChannelData {
+                    let pcm = (from..<from+count).map { Int16(max(-1, min(1, samples[0][$0])) * 32767) }
+                    pcm.withUnsafeBytes { bytes.append(contentsOf: $0) }
+                } else if let samples = buffer.int16ChannelData {
+                    bytes.append(Data(bytes: samples[0] + from, count: count * 2))
+                } else { throw StorageError(description: "Unsupported reply audio format.") }
+                result["rate"] = rate
+            }
+            if !next.complete { break }
         }
         if !bytes.isEmpty {
             result["offset"] = start; result["pcm"] = bytes.base64EncodedString()
             let through = start + bytes.count / 2
             phoneSent = max(phoneSent, through)
-            if let rate = result["rate"] as? Int, through < min(passage.frames, phonePlayed + rate * window / 1000) {
+            if let rate = result["rate"] as? Int, through < min(available, phonePlayed + rate * window / 1000) {
                 result["moreAudio"] = true
             }
         }
@@ -8645,12 +8725,28 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     var playbackStarted: () -> Void = {}
     private func renderNextPassage() {
         guard !stopped, rendering == nil, let passage = passages.first(where: { !$0.complete }) else { return }
+        if phoneSession != nil, passage !== passages.first {
+            var reserve = 0.0
+            if let phoneRate { reserve -= Double(max(0, phonePlayed - phoneBase)) / phoneRate }
+            for queued in passages {
+                if queued === passage { break }
+                for buffer in queued.buffers { reserve += Double(buffer.frameLength) / buffer.format.sampleRate }
+            }
+            // Metadata can look farther ahead than synthesis. Refill from heard
+            // progress, and always allow the current passage to finish rendering.
+            if reserve >= 3 { return }
+        }
         rendering = passage
         func complete() {
             passage.complete = true; rendering = nil
             passage.deliver?(nil)
             renderNextPassage()
         }
+        #if HEY_BOSS_AUDIT
+        if let auditPhoneSynthesis {
+            passage.append(auditPhoneSynthesis(passage.utterance.speechString)); complete(); return
+        }
+        #endif
         func systemVoice() {
             let synth = self.synth ?? AVSpeechSynthesizer()
             self.synth = synth; synth.delegate = self
@@ -8698,6 +8794,31 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         }
         if readerVoice == nil { readerVoice = ReaderVoice(voice: voice) }
     }
+    private func reconcilePhonePassages(_ window: [(text: String, pronunciation: Bool)]) {
+        var retained = 0, end = phoneBase
+        for (index, queued) in passages.enumerated() {
+            let supplied = end < phoneSent
+            end += queued.frames
+            let matches = index < window.count && queued.utterance.speechString == window[index].text && queued.pronunciation == window[index].pronunciation
+            if !matches && !supplied { break }
+            retained += 1
+        }
+        if retained < passages.count {
+            if let rendering, passages[retained...].contains(where: { $0 === rendering }) { self.rendering = nil }
+            passages[retained...].forEach { $0.deliver = nil }
+            passages.removeSubrange(retained...)
+        }
+        passages.append(contentsOf: window.dropFirst(passages.count).map { Passage($0.text, pronunciation: $0.pronunciation) })
+        for queued in passages where queued.deliver == nil { queued.deliver = { [weak self] _ in self?.notifyPhone() } }
+    }
+    func refreshPhoneFollowing(_ following: [(text: String, pronunciation: Bool)]) {
+        guard !stopped, phoneSession != nil, let phonePassage, passages.first === phonePassage else { return }
+        // Publishing more text must not replace the current heard callbacks or
+        // discard any PCM already supplied on this generation's absolute clock.
+        reconcilePhonePassages([(phonePassage.utterance.speechString, phonePassage.pronunciation)] + following)
+        notifyPhone()
+        renderNextPassage()
+    }
     func speak(_ text: String, pronunciation: Bool = false, voice: String? = nil, following: [(text: String, pronunciation: Bool)] = [], highlight: @escaping (NSRange) -> Void, finished: @escaping () -> Void) {
         guard !stopped else { return }
         if let first = passages.first, first.utterance.speechString != text || first.pronunciation != pronunciation {
@@ -8705,23 +8826,35 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         }
         if speechVoice != voice || readerVoice == nil { prepareVoice(voice) }
         let window = [(text: text, pronunciation: pronunciation)] + following
-        passages.append(contentsOf: window.dropFirst(passages.count).map { Passage($0.text, pronunciation: $0.pronunciation) })
+        let continuingPhone = phoneSession != nil && phonePassage == nil && phoneBase > 0 && passages.first.map { $0.utterance.speechString == text && $0.pronunciation == pronunciation } == true
+        if phoneSession != nil {
+            if !continuingPhone {
+                phoneGeneration += 1; phonePlayed = 0; phoneSent = 0; phoneBase = 0; phoneRate = nil
+            }
+            reconcilePhonePassages(window)
+        } else {
+            passages.append(contentsOf: window.dropFirst(passages.count).map { Passage($0.text, pronunciation: $0.pronunciation) })
+        }
         let passage = passages[0]
         if phoneSession != nil {
-            phoneGeneration += 1; phonePlayed = 0; phoneSent = 0; phonePassage = passage
-            passage.deliver = { [weak self] _ in self?.notifyPhone() }
+            phonePassage = passage; phoneRevision += 1
+            let revision = phoneRevision
             notifyPhone()
             var nextWord = 0, announced = false
             phoneFinish = { [weak self] in
-                guard let self else { return }
+                guard let self, self.phoneRevision == revision, self.phonePassage === passage, self.passages.first === passage,
+                      !self.paused, !self.suspended, passage.complete, self.phonePlayed >= self.phoneBase + passage.frames else { return }
                 self.phoneProgress = nil; self.phonePassage = nil; self.phoneFinish = nil
+                passage.deliver = nil; self.phoneBase += passage.frames
                 self.passages.removeFirst(); finished()
             }
             phoneProgress = { [weak self] in
-                guard let self, !self.paused, self.phonePlayed > 0 else { return }
+                guard let self, self.phoneRevision == revision, self.phonePassage === passage, !self.paused, !self.suspended, self.phonePlayed > self.phoneBase else { return }
                 if !announced { announced = true; self.playbackStarted() }
-                while nextWord < passage.words.count, passage.words[nextWord].0 <= self.phonePlayed {
-                    highlight(passage.words[nextWord].1); nextWord += 1
+                let frame = min(passage.frames, self.phonePlayed - self.phoneBase)
+                while self.phoneRevision == revision, !self.paused, !self.suspended, nextWord < passage.words.count, passage.words[nextWord].0 <= frame {
+                    let range = passage.words[nextWord].1; nextWord += 1
+                    highlight(range)
                 }
             }
             renderNextPassage()
@@ -8839,6 +8972,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         if play { resume() }
     }
     private func closeDetector() {
+        discardPhoneInput()
         detectorInput.withLock { try? $0?.close(); $0 = nil }
         detectorLog?.readabilityHandler = nil; detectorLog = nil
         if let worker, worker.isRunning { worker.terminate() }
@@ -8853,7 +8987,8 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
     func stopPlayback() {
         duck(false)
-        phoneGeneration += 1; phonePassage = nil; phoneFinish = nil; phonePlayed = 0; phoneSent = 0
+        phoneGeneration += 1; phoneRevision += 1; phonePassage = nil; phoneFinish = nil
+        phonePlayed = 0; phoneSent = 0; phoneBase = 0; phoneRate = nil
         phoneProgress = nil; notifyPhone()
         parkedFrame = nil; schedulePassage = nil; scheduleGeneration += 1
         paused = false
@@ -16040,7 +16175,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     @objc func toggle() {
         guard pauseID == nil else { return }
-        if phase == .recording { if recording?.isEmpty == false { endRecording("manual") }; return }
+        if phase == .recording { endRecording("manual"); return }
         guard phase == .idle else { stop("Voice off"); return }
         guard beginSession() else { return }
         openVoiceInput()
@@ -16075,7 +16210,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         if audio.playbackOnly {
             stopSpokenReplies(); speakReplies = false; status.stringValue = message; updateComposerActions(); return
         }
-        if phase == .decoding || (phase == .recording && recording?.isEmpty == false) {
+        if phase == .decoding || phase == .recording {
             audio.stop()
             if phase == .recording { endRecording("microphone disconnected") }
             self.audio = nil
@@ -16136,8 +16271,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             recording = Data(); state(.recording, "Pause or click the voice bubble to send · Esc to cancel")
         case .pcm(let pcm) where phase == .recording:
             recording!.append(pcm); meter.capture(pcm)
+            while recording!.count >= 32000 * 120 { endRecording("duration limit", continuing: true) }
             previewRecording()
-            if recording!.count >= 32000 * 120 { endRecording("duration limit") }
         case .ended where phase == .recording: endRecording("pause")
         default: break
         }
@@ -16155,19 +16290,26 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             guard case .success(let (transcript, _)) = result else { return }
             self.previewText = transcript.text
             guard self.heldReply, !transcript.text.isEmpty else { return }
-            self.interruptionAcknowledged = Self.acknowledgment(transcript.text, during: self.interruptionPassage)
+            self.interruptionAcknowledged = Self.acknowledgment((self.transcripts + [transcript.text]).joined(separator: "\n"), during: self.interruptionPassage)
             if self.interruptionAcknowledged { self.audio?.duck(false); self.audio?.resume(); self.playNext() }
             else { self.audio?.pause() }
         } }
     }
-    private func endRecording(_ reason: String) {
-        guard let samples = recording else { return }
+    private func endRecording(_ reason: String, continuing: Bool = false) {
+        guard let recording else { return }
+        let samples = continuing ? Data(recording.prefix(32000 * 120)) : recording
+        let start = Date().timeIntervalSince1970 - Double(recording.count) / 32000
         ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): end=\(reason, privacy: .public) audioMs=\(samples.count / 32)")
-        previewID = nil
-        recording = nil; state(.decoding, reason == "duration limit" ? "Two-minute limit reached · Transcribing…" : "Transcribing…")
-        let start = Date().timeIntervalSince1970 - Double(samples.count) / 32000
-        let clip = ConversationPronunciation.retain(samples, chat: selected, start: start)
-        recordedClips.append((samples, start, clip))
+        previewID = continuing ? UUID() : nil
+        if continuing { previewText = ""; previewPending = false; previewAt = 0 }
+        // A full recognition chunk is not a detector endpoint. Keep accepting PCM
+        // and hold the combined transcript until the utterance really ends.
+        self.recording = continuing ? Data(recording.dropFirst(samples.count)) : nil
+        if !continuing { state(.decoding, "Transcribing…") }
+        if !samples.isEmpty {
+            let clip = ConversationPronunciation.retain(samples, chat: selected, start: start)
+            recordedClips.append((samples, start, clip))
+        }
         transcribeNext()
     }
     private func transcribeNext() {
@@ -16656,7 +16798,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         label.paintWord(styled)
     }
     private func playNext() {
-        guard pauseID == nil, !reading, (!heldReply || interruptionAcknowledged || audio?.isDucked == true), !playbackPaused else { return }
+        guard pauseID == nil, (!heldReply || interruptionAcknowledged || audio?.isDucked == true), !playbackPaused else { return }
+        if reading {
+            if let audio, audio.phoneSession != nil {
+                audio.refreshPhoneFollowing(speech.lazy.filter { !$0.text.isEmpty }.prefix(64).map { ($0.text, $0.pronunciation) })
+            }
+            return
+        }
         while let part = speech.first, part.text.isEmpty {
             speech.removeFirst()
             for cue in part.cues { self.applySlideCue(cue.value) }
@@ -16667,7 +16815,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             var nextCue = 0
             reading = true; playingPassage = part.text; playingThrough = 0; playingWord = NSRange()
             let speaksCount = part.text.utf16.count != part.span.length
-            audio.speak(part.text, pronunciation: part.pronunciation, voice: effectiveSpeechVoice(selected), following: speech.lazy.filter { !$0.text.isEmpty }.prefix(3).map { ($0.text, $0.pronunciation) }, highlight: { [weak self, weak audio] word in
+            audio.speak(part.text, pronunciation: part.pronunciation, voice: effectiveSpeechVoice(selected), following: speech.lazy.filter { !$0.text.isEmpty }.prefix(audio.phoneSession == nil ? 3 : 64).map { ($0.text, $0.pronunciation) }, highlight: { [weak self, weak audio] word in
                 guard let self, self.playbackGeneration == generation, self.audio === audio, self.reading,
                       NSMaxRange(word) <= part.text.utf16.count else { return }
                 if self.foreground, !self.phonePresentation, self.audio?.phoneSession == nil,

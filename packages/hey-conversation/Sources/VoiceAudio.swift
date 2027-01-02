@@ -6,7 +6,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var data = Data()
     private var muted = false
-    private var overflow: ConversationError?
+    private var overflow = false
     private var sequence = 0
     private var pending: Data?
     private var playback = [Int16]()
@@ -24,7 +24,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     // a mute or a stopped input tap must never count as silence.
     var acknowledgedQuiet: Bool {
         lock.lock(); defer { lock.unlock() }
-        return !muted && pending == nil && overflow == nil &&
+        return !muted && pending == nil && !overflow &&
             quietSamples - data.count / 4 >= 60_000 && capturedAt.duration(to: .now) < .milliseconds(250)
     }
     var level: Double {
@@ -36,11 +36,13 @@ final class MicrophoneBuffer: @unchecked Sendable {
         appendLocked(bytes)
     }
     private func appendLocked(_ bytes: Data) {
-        guard !muted, overflow == nil else { return }
-        if data.count + (pending?.count ?? 0) + bytes.count > 7_680_000 {
-            overflow = ConversationError("Voice stopped while offline. Some speech couldn’t be sent. Start voice when connected."); rms = 0
+        guard !muted, !overflow else { return }
+        // Retain the whole callback that crosses the limit, then pause capture
+        // until the Mac acknowledges every saved frame.
+        data.append(bytes)
+        if data.count + (pending?.count ?? 0) > 7_680_000 {
+            overflow = true; rms = 0; quietSamples = 0
         }
-        else { data.append(bytes) }
     }
     func setHeadphones(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
@@ -49,14 +51,18 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
     func bufferPlayback(_ samples: UnsafeBufferPointer<Int16>) {
         lock.lock(); defer { lock.unlock() }
-        guard !muted, !headphones else { return }
+        guard !muted, !headphones, !overflow else { return }
         playback.append(contentsOf: samples)
         // Match the Mac's bounded, 200 ms render reference; never use queued TTS.
         if playback.count > 3200 { playback.removeFirst(playback.count - 3200) }
     }
     func capture(_ samples: UnsafeBufferPointer<Int16>) {
         lock.lock(); defer { lock.unlock() }
-        guard !muted, overflow == nil else { return }
+        guard !muted else { return }
+        // A capacity pause is healthy capture. Missing callbacks must still
+        // trigger recovery while saved audio drains.
+        capturedAt = .now
+        guard !overflow else { return }
         var stereo = [Int16](repeating: 0, count: samples.count * 2)
         var sum = 0.0
         for i in samples.indices {
@@ -69,16 +75,14 @@ final class MicrophoneBuffer: @unchecked Sendable {
         for i in 0..<used { stereo[2 * i + 1] = playback[i].littleEndian }
         playback.removeFirst(used)
         stereo.withUnsafeBytes { appendLocked(Data($0)) }
-        rms = overflow == nil && !samples.isEmpty ? sqrt(sum / Double(samples.count)) : 0
+        rms = !overflow && !samples.isEmpty ? sqrt(sum / Double(samples.count)) : 0
         // 3.75 s below -50 dBFS leaves the model its full 3.5 s thinking pause.
-        quietSamples = rms < 0.00316 ? quietSamples + samples.count : 0
-        capturedAt = .now
+        quietSamples = !overflow && rms < 0.00316 ? quietSamples + samples.count : 0
     }
     func take(maxBytes: Int = 16384) throws -> (Data, Int) {
         lock.lock(); defer { lock.unlock() }
-        if let overflow { throw overflow }
         if let pending { return (pending, sequence) }
-        let count = min(data.count, max(4, min(maxBytes, 32768)) / 4 * 4)
+        let count = min(data.count, max(4, min(maxBytes, 131072)) / 4 * 4)
         guard count > 0 else { return (Data(), sequence) }
         // Copy just the packet, so capture can append without copying the entire backlog.
         let packet = data.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: count) }
@@ -91,20 +95,25 @@ final class MicrophoneBuffer: @unchecked Sendable {
     func acknowledge(_ value: Int) throws {
         lock.lock(); defer { lock.unlock() }
         guard value >= 0, value <= sequence else { throw ConversationError("Your Mac couldn’t confirm the audio. Start voice again.") }
-        if value == sequence { pending = nil }
+        if value == sequence {
+            pending = nil
+            if overflow && data.isEmpty {
+                overflow = false; quietSamples = 0; playback.removeAll(keepingCapacity: true)
+            }
+        }
     }
     var queuedBytes: Int {
         lock.lock(); defer { lock.unlock() }
         return data.count
     }
-    func checkCapacity() throws {
+    var captureLimitReached: Bool {
         lock.lock(); defer { lock.unlock() }
-        if let overflow { throw overflow }
+        return overflow
     }
     func mute(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
         if muted != value { quietSamples = 0; capturedAt = .now }
-        muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = nil; rms = 0; playback.removeAll(keepingCapacity: true) }
+        muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = false; rms = 0; playback.removeAll(keepingCapacity: true) }
     }
 }
 
@@ -291,13 +300,31 @@ final class VoiceAudio {
             }
             if let error { throw error }; buffer = converted
         }
+        // A sub-sample tail still needs a queued, epoch-guarded completion.
+        if buffer.frameLength == 0 {
+            buffer.frameLength = 1
+            buffer.floatChannelData![0][0] = input.floatChannelData![0][frames - 1]
+        }
         let scheduledEpoch = epoch, end = offset + frames
-        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            Task { @VoiceAudioActor in
-                guard let self, !self.stopped, Self.sessionOwner === self,
-                      self.epoch == scheduledEpoch, self.engine.isRunning else { return }
-                self.played = max(self.played, end)
-                if self.played == self.received { self.reportPlayback(false) }
+        let convertedFrames = Int(buffer.frameLength)
+        // Refill the reserve as it is heard, even when one response contains it all.
+        let chunkFrames = Int(output.sampleRate / 10)
+        for start in stride(from: 0, to: convertedFrames, by: chunkFrames) {
+            let count = min(chunkFrames, convertedFrames - start)
+            let chunk = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(count))!
+            chunk.frameLength = AVAudioFrameCount(count)
+            chunk.floatChannelData![0].update(from: buffer.floatChannelData![0].advanced(by: start), count: count)
+            // Round intermediate source positions down; the final tail ends exactly.
+            let chunkEnd = start + count
+            let heardEnd = chunkEnd == convertedFrames ? end
+                : offset + min(frames, Int(Double(chunkEnd) * rate / output.sampleRate))
+            player.scheduleBuffer(chunk, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                Task { @VoiceAudioActor in
+                    guard let self, !self.stopped, Self.sessionOwner === self,
+                          self.epoch == scheduledEpoch, self.engine.isRunning else { return }
+                    self.played = max(self.played, heardEnd)
+                    if self.played == self.received { self.reportPlayback(false) }
+                }
             }
         }
         received = end

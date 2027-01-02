@@ -1,5 +1,6 @@
 import XCTest
 import CryptoKit
+import Network
 @testable import HeyConversation
 
 @MainActor
@@ -68,6 +69,62 @@ final class ConnectionDiagnosticsTests: XCTestCase {
             XCTAssertEqual(json["build"] as? String, "0")
             XCTAssertNil(json["error_domain"]); XCTAssertNil(json["status"])
         }
+    }
+
+    func testNativePOSIXErrorsKeepTheirCanonicalDomainAndRawCode() throws {
+        for code in [POSIXErrorCode.ENETDOWN, .ENETUNREACH, .ECONNREFUSED] {
+            let event = ConnectionDiagnostics.Event(session: UUID(), build: "1", stage: .request_failed,
+                time_ms: 0, elapsed_ms: 0, error: NWError.posix(code))
+            let data = try JSONEncoder().encode(event)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(json["error_domain"] as? String, NSPOSIXErrorDomain)
+            XCTAssertEqual(json["error_code"] as? Int, Int(code.rawValue))
+            XCTAssertNil(json["underlying_domain"])
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("description"))
+        }
+        // A custom NSError domain must not impersonate the typed Network error.
+        let custom = ConnectionDiagnostics.Event(session: UUID(), build: "1", stage: .request_failed,
+            time_ms: 0, elapsed_ms: 0, error: NSError(domain: "Network.NWError", code: 50))
+        XCTAssertNil(custom.error_domain)
+    }
+
+    func testUDPViabilityLossDoesNotThrottleTheActualRequestFailure() throws {
+        // No collector endpoint: recording exercises the throttle without network I/O.
+        let diagnostics = ConnectionDiagnostics(connection(host: "example.com"))
+        func recorded() throws -> [ConnectionDiagnostics.Stage: TimeInterval] {
+            try XCTUnwrap(Mirror(reflecting: diagnostics).children.first { $0.label == "last" }?.value
+                as? [ConnectionDiagnostics.Stage: TimeInterval])
+        }
+        diagnostics.record(.udp_viability_lost, error: URLError(.networkConnectionLost))
+        let viability = try XCTUnwrap(recorded()[.udp_viability_lost])
+        diagnostics.record(.request_failed, error: NWError.posix(.ENETDOWN))
+        let failure = try XCTUnwrap(recorded()[.request_failed])
+        diagnostics.record(.udp_viability_lost, error: URLError(.networkConnectionLost))
+        diagnostics.record(.request_failed, error: NWError.posix(.ENETUNREACH))
+        XCTAssertEqual(try recorded()[.udp_viability_lost], viability)
+        XCTAssertEqual(try recorded()[.request_failed], failure)
+        XCTAssertEqual(try recorded().count, 2)
+    }
+
+    func testPropagatedViabilityLossDoesNotOccupyRequestFailureStage() async throws {
+        var connection = connection(host: "127.0.0.1"); connection.remote?.ca_certificate = nil
+        connection.remote?.bridge_url = "wss://127.0.0.1:9/tunnel"
+        let diagnostics = ConnectionDiagnostics(connection)
+        let tunnel = try NativeTunnel(connection: connection, diagnostics: diagnostics)
+        defer { tunnel.close() }
+        tunnel.recordFailure(URLError(.networkConnectionLost), stage: .udp_viability_lost)
+        do {
+            _ = try await tunnel.request(body: Data())
+            XCTFail("The stored viability failure must still stop the request.")
+        } catch { XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost) }
+        let before = try XCTUnwrap(Mirror(reflecting: diagnostics).children.first { $0.label == "last" }?.value
+            as? [ConnectionDiagnostics.Stage: TimeInterval])
+        XCTAssertNotNil(before[.udp_viability_lost])
+        XCTAssertNil(before[.request_failed])
+        tunnel.recordFailure(NWError.posix(.ENETDOWN), stage: .request_failed)
+        let after = try XCTUnwrap(Mirror(reflecting: diagnostics).children.first { $0.label == "last" }?.value
+            as? [ConnectionDiagnostics.Stage: TimeInterval])
+        XCTAssertNotNil(after[.request_failed])
     }
 
     func testFirstFailureSurvivesLaterSendReceiveAndCompletionErrors() async throws {

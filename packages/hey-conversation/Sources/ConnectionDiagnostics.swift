@@ -6,7 +6,7 @@ import OSLog
 final class ConnectionDiagnostics {
     enum Stage: String, Encodable {
         case connect, websocket_open, websocket_receive, websocket_send, websocket_complete
-        case wireguard_ready, request_start, request_complete, request_failed, network_changed, close
+        case wireguard_ready, request_start, request_complete, request_failed, udp_viability_lost, network_changed, close
     }
     enum Route: String, Encodable { case wifi, cellular, wired, other, unavailable }
 
@@ -30,6 +30,10 @@ final class ConnectionDiagnostics {
             self.stage = stage; self.time_ms = time_ms; self.elapsed_ms = elapsed_ms
             self.status = status.flatMap(UInt16.init(exactly:)); self.route = route
             if let error, !ConnectionDiagnostics.isCancellation(error) {
+                if let network = error as? NWError, case .posix(let code) = network {
+                    error_domain = NSPOSIXErrorDomain; error_code = Int64(code.rawValue)
+                    return
+                }
                 let error = error as NSError
                 error_domain = Self.domain(error.domain); error_code = Int64(error.code)
                 if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {

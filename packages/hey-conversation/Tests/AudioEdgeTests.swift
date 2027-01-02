@@ -5,6 +5,136 @@ import Darwin
 @testable import HeyConversation
 
 final class AudioEdgeTests: XCTestCase {
+    @VoiceAudioActor func testTinyResampledTailCallbacksCannotAdvanceDiscardedEpochs() async throws {
+        let audio = VoiceAudio()
+        defer { audio.stop() }
+        try await audio.start()
+        let captureDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while audio.microphone.queuedBytes == 0, ContinuousClock.now < captureDeadline {
+            _ = try audio.recoverIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard audio.microphone.queuedBytes > 0 else { XCTFail("Audio must be active before testing playback."); return }
+        let reserve = Data(repeating: 0, count: 192000).base64EncodedString()
+        for tailFrames in 1...2 {
+            let tail = Data(repeating: 0, count: tailFrames * 2).base64EncodedString()
+            for paused in [false, true] {
+                let generation = audio.generation + 1
+                try audio.playback(["generation": generation, "offset": 0, "rate": 96000.0, "pcm": reserve])
+                try audio.playback(["generation": generation, "offset": 96000, "rate": 96000.0, "pcm": tail])
+                try audio.playback(["generation": paused ? generation : generation + 1, "paused": paused])
+                XCTAssertEqual(audio.received, 0)
+                try await Task.sleep(for: .milliseconds(1200))
+                XCTAssertEqual(audio.played, 0, "Discarding a queued tail must invalidate its completion callback.")
+                try audio.playback(["generation": audio.generation, "offset": 0, "rate": 96000.0, "pcm": tail])
+                let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                while audio.played < tailFrames, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(audio.played, tailFrames, "Only the replacement epoch may acknowledge its tail.")
+                XCTAssertEqual(audio.received, tailFrames)
+            }
+        }
+    }
+
+    @VoiceAudioActor func testTinyResampledTerminalTailsCompleteAfterQueuedAudio() async throws {
+        let audio = VoiceAudio()
+        defer { audio.stop() }
+        try await audio.start()
+        let captureDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while audio.microphone.queuedBytes == 0, ContinuousClock.now < captureDeadline {
+            _ = try audio.recoverIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard audio.microphone.queuedBytes > 0 else { XCTFail("Audio must be active before testing playback."); return }
+        for tailFrames in 1...2 {
+            let reserveFrames = 96000
+            let reserve = Data(repeating: 0, count: reserveFrames * 2).base64EncodedString()
+            let tail = Data(repeating: 0, count: tailFrames * 2).base64EncodedString()
+            try audio.playback(["generation": tailFrames, "offset": 0, "rate": 96000.0, "pcm": reserve])
+            try audio.playback(["generation": tailFrames, "offset": reserveFrames, "rate": 96000.0, "pcm": tail])
+            XCTAssertEqual(audio.received, reserveFrames + tailFrames)
+            XCTAssertEqual(audio.played, 0, "A sub-sample tail must not acknowledge the queued reserve immediately.")
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertLessThan(audio.played, reserveFrames, "The tail must wait behind the preceding second of audio.")
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while audio.played < audio.received, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(audio.played, reserveFrames + tailFrames,
+                           "The terminal \(tailFrames)-frame packet must complete even when resampling produces no frames.")
+        }
+    }
+
+    @VoiceAudioActor func testLargePlaybackPacketsAdvanceHeardPositionBeforeCompletionAtEverySourceRate() async throws {
+        let audio = VoiceAudio()
+        defer { audio.stop() }
+        try await audio.start()
+        let captureDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while audio.microphone.queuedBytes == 0, ContinuousClock.now < captureDeadline {
+            _ = try audio.recoverIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard audio.microphone.queuedBytes > 0 else { XCTFail("Audio must be active before testing playback."); return }
+        for (index, rate) in [8000.0, 16000.0, 24000.0, 44100.0, 48000.0, 96000.0].enumerated() {
+            let generation = index + 1
+            let offset = Int(rate / 10)
+            let primer = Data(repeating: 0, count: offset * 2).base64EncodedString()
+            try audio.playback(["generation": generation, "offset": 0, "rate": rate, "pcm": primer])
+            var deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while audio.played < offset, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            guard audio.played == offset else { XCTFail("The primer must play at \(rate) Hz."); return }
+
+            // An odd source length also exercises a partial converted tail.
+            let frames = Int(rate * 1.5) + 1
+            let reserve = Data(repeating: 0, count: frames * 2).base64EncodedString()
+            let started = ContinuousClock.now
+            try audio.playback(["generation": generation, "offset": offset, "rate": rate, "pcm": reserve])
+            XCTAssertEqual(audio.received, offset + frames)
+            XCTAssertEqual(audio.played, offset, "Scheduling must not acknowledge unheard PCM.")
+            deadline = started.advanced(by: .seconds(1))
+            while audio.played == offset, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertGreaterThan(audio.played, offset, "A 1.5-second reserve must report heard progress within a second at \(rate) Hz.")
+            XCTAssertLessThan(audio.played, offset + frames)
+            XCTAssertEqual((audio.played - offset) % Int(rate / 10), 0,
+                           "Intermediate endpoints must use source frames, including after resampling.")
+            deadline = started.advanced(by: .seconds(4))
+            while audio.played < offset + frames, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(audio.played, offset + frames, "The partial tail must acknowledge the exact final source frame at \(rate) Hz.")
+        }
+    }
+
+    func testMicrophonePacketCapsAlignFramesAndPreservePendingRetries() throws {
+        let captured = Data((0..<262144).map { UInt8(truncatingIfNeeded: $0) })
+        let cases: [(Int?, Int)] = [
+            (nil, 16384), (32768, 32768),
+            (Int.min, 4), (-1, 4), (0, 4), (1, 4), (3, 4), (4, 4), (7, 4),
+            (16387, 16384), (32771, 32768), (131071, 131068),
+            (131072, 131072), (131075, 131072), (Int.max, 131072),
+        ]
+        for (requested, expected) in cases {
+            let microphone = MicrophoneBuffer()
+            microphone.append(captured)
+            let first = try requested.map { try microphone.take(maxBytes: $0) } ?? microphone.take()
+            XCTAssertEqual(first.0.count, expected, "Requested cap: \(String(describing: requested))")
+            XCTAssertEqual(first.0.count % 4, 0, "Packets must contain whole microphone/reference frames.")
+            XCTAssertEqual(first.0, captured.prefix(expected))
+            XCTAssertEqual(first.1, 1)
+            XCTAssertEqual(microphone.queuedBytes, captured.count - expected)
+
+            for retryCap in [Int.min, 7, 32768, Int.max] {
+                let retry = try microphone.take(maxBytes: retryCap)
+                XCTAssertEqual(retry.0, first.0, "Changing the requested cap must not resize pending audio.")
+                XCTAssertEqual(retry.1, first.1)
+                XCTAssertEqual(microphone.queuedBytes, captured.count - expected)
+            }
+            let defaultRetry = try microphone.take()
+            XCTAssertEqual(defaultRetry.0, first.0)
+            XCTAssertEqual(defaultRetry.1, first.1)
+            try microphone.acknowledge(first.1)
+            let next = try microphone.take(maxBytes: 7)
+            XCTAssertEqual(next.0, captured.subdata(in: expected..<(expected + 4)),
+                           "A new cap applies after acknowledgement, without skipping queued frames.")
+            XCTAssertEqual(next.1, first.1 + 1)
+        }
+    }
+
     func testQuietFallbackRequiresAcknowledgedContinuousMicSilence() throws {
         let mic = MicrophoneBuffer()
         func capture(_ sample: Int16, _ count: Int) throws {
@@ -24,6 +154,46 @@ final class AudioEdgeTests: XCTestCase {
         XCTAssertTrue(mic.acknowledgedQuiet)
         mic.mute(true); mic.mute(false)
         XCTAssertFalse(mic.acknowledgedQuiet)
+    }
+
+    func testCapacityPauseDoesNotHideMissingCaptureCallbacksOrCountAsQuiet() async throws {
+        let mic = MicrophoneBuffer()
+        func drain() throws {
+            while mic.queuedBytes > 0 {
+                let packet = try mic.take(maxBytes: 131072)
+                try mic.acknowledge(packet.1)
+            }
+        }
+        Array(repeating: Int16(0), count: 60_000).withUnsafeBufferPointer { mic.capture($0) }
+        try drain()
+        XCTAssertTrue(mic.acknowledgedQuiet)
+        mic.append(Data(repeating: 0, count: 7_680_000))
+        [Int16(100), 100].withUnsafeBufferPointer { mic.bufferPlayback($0) }
+        [Int16(0)].withUnsafeBufferPointer { mic.capture($0) }
+        XCTAssertTrue(mic.captureLimitReached)
+        XCTAssertFalse(mic.acknowledgedQuiet)
+        let retained = mic.queuedBytes
+
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertTrue(mic.captureStalled, "A missing microphone callback must still be detected during a capacity pause.")
+        [Int16(0)].withUnsafeBufferPointer { mic.capture($0) }
+        XCTAssertFalse(mic.captureStalled, "Healthy callbacks must not restart the audio engine just because capture is paused.")
+        XCTAssertEqual(mic.queuedBytes, retained)
+        [Int16(100)].withUnsafeBufferPointer { mic.bufferPlayback($0) }
+        try drain()
+        XCTAssertFalse(mic.captureLimitReached)
+        XCTAssertFalse(mic.acknowledgedQuiet, "Acknowledging old silence must not count the capacity pause as quiet capture.")
+        [Int16(0)].withUnsafeBufferPointer { mic.capture($0) }
+        let resumed = try mic.take()
+        XCTAssertEqual(resumed.0, Data(repeating: 0, count: 4), "Paused playback references must not leak into resumed capture.")
+        try mic.acknowledge(resumed.1)
+        Array(repeating: Int16(0), count: 59_998).withUnsafeBufferPointer { mic.capture($0) }
+        try drain()
+        XCTAssertFalse(mic.acknowledgedQuiet)
+        [Int16(0)].withUnsafeBufferPointer { mic.capture($0) }
+        let fresh = try mic.take()
+        try mic.acknowledge(fresh.1)
+        XCTAssertTrue(mic.acknowledgedQuiet, "Fresh acknowledged silence must still enable the current quiet fallback.")
     }
 
     @VoiceAudioActor func testRunningEngineWithMissingMicCallbacksRecovers() async throws {
@@ -339,8 +509,48 @@ final class AudioEdgeTests: XCTestCase {
         let next = try microphone.take(maxBytes: 32768)
         XCTAssertEqual(next.0.count, 32768, "Confirmed input must release space for new capture.")
         XCTAssertEqual(microphone.queuedBytes + next.0.count, capacity)
-        microphone.append(Data(repeating: 3, count: 2))
-        XCTAssertThrowsError(try microphone.take(), "One additional PCM sample exceeds the total retained capture limit.")
+        let boundary = [Int16(73), -19].withUnsafeBytes { Data($0) }
+        microphone.append(boundary)
+        XCTAssertTrue(microphone.captureLimitReached)
+        XCTAssertThrowsError(try microphone.acknowledge(-1))
+        XCTAssertThrowsError(try microphone.acknowledge(next.1 + 1))
+        microphone.append(Data(repeating: 4, count: 1024))
+        XCTAssertEqual(microphone.queuedBytes + next.0.count, capacity + boundary.count,
+                       "Retain the callback that crosses the limit, then pause further capture.")
+        var recovered = inFlight.0
+        var lastSequence = inFlight.1
+        while true {
+            let packet = try microphone.take(maxBytes: 32768)
+            if packet.0.isEmpty { break }
+            XCTAssertTrue(microphone.captureLimitReached, "Capture must remain paused while any packet is unacknowledged.")
+            XCTAssertEqual(packet.1, lastSequence + 1)
+            // Partial acceptance and lost replies must retry exactly the same packet.
+            try microphone.acknowledge(packet.1 - 1)
+            let retry = try microphone.take(maxBytes: 4)
+            XCTAssertEqual(retry.0, packet.0)
+            XCTAssertEqual(retry.1, packet.1)
+            XCTAssertTrue(microphone.captureLimitReached, "An old receipt must not resume capture, even when the last packet is pending.")
+            let queued = microphone.queuedBytes
+            [Int16(500)].withUnsafeBufferPointer { microphone.capture($0) }
+            XCTAssertEqual(microphone.queuedBytes, queued, "Capture must stay paused until the final packet is confirmed.")
+            recovered.append(packet.0)
+            try microphone.acknowledge(packet.1)
+            XCTAssertEqual(microphone.captureLimitReached, queued > 0,
+                           "Resume only once both queued and pending audio have been acknowledged.")
+            lastSequence = packet.1
+        }
+        var expected = Data(repeating: 1, count: capacity)
+        expected.append(Data(repeating: 2, count: inFlight.0.count))
+        expected.append(boundary)
+        XCTAssertEqual(recovered, expected, "Overflow recovery must deliver every captured byte, once and in order.")
+        XCTAssertFalse(microphone.captureLimitReached)
+        XCTAssertTrue(try microphone.take().0.isEmpty,
+                      "Drained input must allow playback-only exchanges, not terminate the reply.")
+        [Int16(0), 1024].withUnsafeBufferPointer { microphone.capture($0) }
+        let fresh = try microphone.take()
+        XCTAssertEqual(fresh.0, [Int16(0), 0, 1024, 0].withUnsafeBytes { Data($0) },
+                       "Fresh silence and speech must reach the detector after overflow recovery.")
+        XCTAssertEqual(fresh.1, lastSequence + 1)
     }
 
     @VoiceAudioActor func testGenerationAndPauseDiscardCallbacksWithoutAcknowledgingUnheardAudio() async throws {

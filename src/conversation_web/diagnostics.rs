@@ -53,6 +53,7 @@ impl Event {
                 | "request_start"
                 | "request_complete"
                 | "request_failed"
+                | "udp_viability_lost"
                 | "network_changed"
                 | "close"
         );
@@ -192,6 +193,7 @@ mod tests {
             "request_start",
             "request_complete",
             "request_failed",
+            "udp_viability_lost",
             "network_changed",
             "close",
         ] {
@@ -217,6 +219,26 @@ mod tests {
             event["underlying_domain"] = json!(domain);
             assert!(Event::parse(event.to_string().as_bytes()).is_ok());
         }
+    }
+
+    #[test]
+    fn diagnostics_preserves_viability_and_native_posix_failures() {
+        for (stage, domain, code) in [
+            ("udp_viability_lost", "NSURLErrorDomain", -1005),
+            ("request_failed", "NSPOSIXErrorDomain", 50),
+        ] {
+            let value = json!({"session":"12345678-1234-4234-8234-123456789abc",
+                "build":"1", "stage":stage, "time_ms":1, "elapsed_ms":0,
+                "error_domain":domain, "error_code":code});
+            let parsed = Event::parse(value.to_string().as_bytes()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+        }
+        let mut unsafe_domain = event();
+        unsafe_domain["error_domain"] = json!("Network.NWError");
+        assert!(matches!(
+            Event::parse(unsafe_domain.to_string().as_bytes()),
+            Err(400)
+        ));
     }
 
     #[test]

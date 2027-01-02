@@ -156,6 +156,7 @@ final class ConversationStore {
     private var stopping = [String: Task<Void, Error>]()
     private var pendingMute: Bool?
     private var pendingPause: Bool?
+    private var captureLimitReached = false
     private var pendingSave: Task<Void, Never>?
     private var cacheReadable = true
     var draft: String {
@@ -167,6 +168,7 @@ final class ConversationStore {
     }
     var phase: String { voiceStarting ? "starting" : reconnecting ? "reconnecting" : voiceOn ? snapshot?.voice.phase ?? "listening" : "idle" }
     var voiceTitle: String {
+        if (voiceStarting || voiceOn), captureLimitReached { return "Microphone paused" }
         if voiceStarting { return "Voice" }
         if reconnecting, connectionInterrupted { return "Voice unavailable" }
         if !voiceOn { return "Start voice" }
@@ -991,7 +993,7 @@ final class ConversationStore {
         }
         spokenMessages.removeAll()
         let currentSelection = selection
-        voiceStarting = true; notice = ""
+        voiceStarting = true; captureLimitReached = false; notice = ""
         microphoneMuted = false; snapshot?.muted = false
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
         UIApplication.shared.isIdleTimerDisabled = true
@@ -1024,7 +1026,8 @@ final class ConversationStore {
                     do {
                         while voiceStarting, audio === engine, !Task.isCancelled {
                             _ = try await engine.recoverIfNeeded()
-                            try engine.microphone.checkCapacity()
+                            guard !Task.isCancelled, audio === engine else { return }
+                            updateCaptureLimit(engine)
                             try await Task.sleep(for: .milliseconds(65))
                         }
                     } catch {
@@ -1046,7 +1049,7 @@ final class ConversationStore {
                         try await ensureChat(chat)
                         guard !Task.isCancelled, audio === engine, sessionID == id,
                               transport === currentTransport, selection == currentSelection else { throw CancellationError() }
-                        ready = try await call("start", ["chat": chat, "session": id, "duplex": true])
+                        ready = try await call("start", ["chat": chat, "session": id, "duplex": true, "keepRecording": true])
                         retryMilliseconds = 65
                     }
                     catch {
@@ -1060,7 +1063,7 @@ final class ConversationStore {
                       transport === currentTransport, selection == currentSelection else { throw CancellationError() }
                 if ready["ended"] as? Bool == true { throw CancellationError() }
                 guard ready["duplex"] as? Bool == true, ready["inputAcknowledged"] as? Bool == true else { throw ConversationError("Update Hey Boss on your Mac to start voice.") }
-                let inputBytes = min(32768, max(4, ready["inputBytes"] as? Int ?? 16384)) / 4 * 4
+                let inputBytes = min(131072, max(4, ready["inputBytes"] as? Int ?? 16384)) / 4 * 4
                 try Task.checkCancellation()
                 snapshot?.voiceStamp = nil
                 snapshot?.voice = Snapshot.Voice(phase: "listening", message: "Listening", interrupt: false, listeningPaused: false)
@@ -1097,11 +1100,24 @@ final class ConversationStore {
             }
         }
     }
+    private func updateCaptureLimit(_ engine: VoiceAudio) {
+        let pausedNotice = "Microphone paused at the offline recording limit. Keep voice open to send buffered speech and hear the reply."
+        let resumedNotice = "Buffered speech sent. Microphone resumed."
+        let paused = engine.microphone.captureLimitReached
+        if paused, !captureLimitReached, notice.isEmpty || notice == resumedNotice {
+            notice = pausedNotice
+        } else if !paused, captureLimitReached, !microphoneMuted, pendingMute == nil {
+            if notice.isEmpty || notice == pausedNotice { notice = resumedNotice }
+            UIAccessibility.post(notification: .announcement, argument: resumedNotice)
+        }
+        captureLimitReached = paused
+    }
     private func pump(_ engine: VoiceAudio, id: String, chat: String, inputBytes: Int) async {
         var retryMilliseconds = 250
         var finishedQuiet = false
         while !Task.isCancelled && sessionID == id && audio === engine && (voiceOn || replyOn) {
             do {
+                updateCaptureLimit(engine)
                 let nextExchange = ContinuousClock.now.advanced(by: .milliseconds(65))
                 _ = try await engine.recoverIfNeeded()
                 guard !Task.isCancelled, sessionID == id, audio === engine else { return }
@@ -1111,7 +1127,7 @@ final class ConversationStore {
                 // unmuted words local until the control request is confirmed.
                 audioPlaying = position.received > position.played
                 let (pcm, input) = try inputBytes > 0 && pendingMute == nil ? engine.microphone.take(maxBytes: inputBytes) : (Data(), 0)
-                var fields: [String: Any] = ["chat": chat, "session": id, "generation": position.generation, "played": position.played, "received": position.received, "playbackMilliseconds": 1500]
+                var fields: [String: Any] = ["chat": chat, "session": id, "generation": position.generation, "played": position.played, "received": position.received, "playbackMilliseconds": 3000]
                 if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString(); fields["input"] = input }
                 fields["voiceStamp"] = snapshot?.voiceStamp
                 let response = try await call("exchange", fields)
@@ -1178,6 +1194,7 @@ final class ConversationStore {
         let currentTransport = transport, currentSelection = selection
         starting?.cancel(); starting = nil; pumping?.cancel(); pumping = nil
         pendingMute = nil; pendingPause = nil
+        captureLimitReached = false
         engine?.microphone.mute(true)
         confirmedVoiceTurn = nil
         audio = nil; sessionID = nil; voiceStarting = false; voiceOn = false; reconnecting = false
