@@ -61,7 +61,7 @@ async fn serve() -> Result<()> {
                 let id = id.to_owned();
                 let model = req["model"].as_str().unwrap_or("gpt-6.2-sol").to_owned();
                 suggestion = Some(tokio::spawn(async move {
-                    if let Ok(Ok(Some(text))) = tokio::time::timeout(
+                    let text = match tokio::time::timeout(
                         std::time::Duration::from_secs(30),
                         hey_boss_conversation::suggestion::sample(
                             &http,
@@ -72,10 +72,12 @@ async fn serve() -> Result<()> {
                             &model,
                         ),
                     )
-                    .await
-                    {
-                        let _ = emit(json!({"Suggestion":{"message":id,"text":text}}));
-                    }
+                    .await {
+                        Ok(Ok(text)) => text.unwrap_or_default(),
+                        Ok(Err(error)) => { eprintln!("Suggestion failed: {error:#}"); String::new() }
+                        Err(_) => String::new(),
+                    };
+                    let _ = emit(json!({"Suggestion":{"message":id,"text":text}}));
                 }));
                 continue;
             }

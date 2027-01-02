@@ -52,6 +52,8 @@ pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
         {
             let (id, _) = suggestion.take().unwrap();
             let _ = session.cancel_suggestion(&format!("suggestion-{id}"));
+            serde_json::to_writer(&mut out, &serde_json::json!({"Suggestion":{"message":id,"text":""}}))?;
+            writeln!(out)?; out.flush()?;
         }
         let input = if active || suggestion.is_some() {
             rx.try_recv()
@@ -100,22 +102,20 @@ pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
                 && let Some((id, _)) = &suggestion
                 && value["id"].as_str() == Some(format!("suggestion-{id}").as_str())
             {
-                if let Some(text) = value["result"]["text"]
+                let text = value["result"]["text"]
                     .as_str()
                     .map(str::trim)
                     .filter(|text| {
                         !text.is_empty()
                             && text.chars().count() <= 240
                             && !text.chars().any(char::is_control)
-                    })
-                {
+                    }).unwrap_or_default();
                     serde_json::to_writer(
                         &mut out,
                         &serde_json::json!({"Suggestion":{"message":id,"text":text}}),
                     )?;
                     writeln!(out)?;
                     out.flush()?;
-                }
                 suggestion = None;
                 continue;
             }

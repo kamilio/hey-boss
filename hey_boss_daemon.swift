@@ -14195,6 +14195,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     }
                 }
             }
+            if recent.last != id {
+                recent.removeAll { $0 == id }; recent.append(id)
+                if recent.count > 8, let evicted = chats[recent.removeFirst()] { retire(evicted) }
+            }
             if fresh || request.action == "open" {
                 if let source, source !== target, let audio = source.audio {
                     guard target.pauseID == nil, target.terminal == nil else { return ["pending":true] }
@@ -14290,11 +14294,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         fileprivate func retire(_ chat: VoiceConversation) {
             guard chat !== current, chat.phase == .idle, chat.recording == nil, chat.transcriptionID == nil,
+                  chat.suggestionTurn == nil,
                   chat.recordedClips.isEmpty, chat.queuedMessages.isEmpty, chat.approvals.isEmpty,
                   chat.delegateResults.isEmpty, !chat.activities.contains(where: { $0.state == "Running" }),
                   chat.t3Watcher == nil, chat.input.stringValue.isEmpty, chat.pendingCapture == nil, chat.selections.isEmpty else { return }
             chat.closeWorkspace()
-            // Keep recent desktop transcripts laid out, but release idle agent processes.
+            // Retain recent desktop and phone chats while releasing their idle agents.
             guard !recent.contains(chat.selected) else { return }
             if chat.closingWorkspaces.isEmpty {
                 chats.removeValue(forKey: chat.selected); return
@@ -16524,13 +16529,15 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         if !generatedFiles.isEmpty { append("", from:"Hey Boss", files:takeGeneratedFiles()) }
         dismissApprovals(); turnDone = true; updateComposerActions()
         if !save() { failTerminal(status.stringValue) }
-        playNext(); generateTitle()
         if terminal == nil, queuedMessages.isEmpty,
            messages.last(where: { $0.speaker == "You" || $0.speaker == "T3" })?.speaker == "You", let activeTurn {
             suggestionTurn = activeTurn
-            if directory == nil { try? write(["suggest":activeTurn.uuidString, "model":model]) }
-            else { try? write(["suggest":activeTurn.uuidString]) }
+            do {
+                if directory == nil { try write(["suggest":activeTurn.uuidString, "model":model]) }
+                else { try write(["suggest":activeTurn.uuidString]) }
+            } catch { suggestionTurn = nil }
         }
+        playNext(); generateTitle()
         let chat = selected
         DispatchQueue.main.async { [weak self] in guard let self, self.selected == chat else { return }; self.drainQueue() }
     }
@@ -16980,8 +16987,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         switch kind {
         case "Suggestion":
             guard turnDone, suggestionTurn != nil, suggestionTurn == activeTurn, data["message"] as? String == activeTurn?.uuidString,
-                  let text = data["text"] as? String, !text.isEmpty else { return }
-            suggestion = text; updateComposerActions()
+                  let text = data["text"] as? String else { return }
+            suggestionTurn = nil; suggestion = text.isEmpty ? nil : text
+            updateComposerActions(); sessions?.retire(self)
         case "DelegateReady":
             if !delegateResults.contains(where: { $0["id"] as? String == id }) { delegateResults.append(data) }
             deliverDelegateResults()
@@ -17218,6 +17226,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         do { try write(["decision":id,"allow":allow]); presentApproval() } catch { workspaceFailed(error.localizedDescription) }
     }
     private func closeWorkspace() {
+        suggestionTurn = nil
         discardingReply = false
         delegateResults.removeAll()
         let key = directory == nil ? agentStateURL.path : thread
