@@ -56,7 +56,7 @@ final class PersistenceTests: XCTestCase {
         try SavedConversation().save()
         let store = ConversationStore()
         defer { store.foreground(false); store.transport?.close() }
-        await store.refresh(); store.speakReplies = false
+        await store.refresh(); if store.speakReplies { store.toggleSpeakReplies() }
         store.draft = "Keep working until I stop."
         await store.send()
         XCTAssertEqual(store.responseStatus, "Sending…", "Durable save must immediately show progress before a request starts.")
@@ -91,6 +91,14 @@ final class PersistenceTests: XCTestCase {
         _ = try await fixture(["finishReply": true])
         await store.refresh()
         XCTAssertNil(store.responseStatus, "An empty completed turn must clear pending Thinking.")
+        _ = try await fixture(["holdReply": true])
+        store.draft = "Stop this from another device."
+        await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty && store.replyActive }
+        _ = try await fixture(["externalStop": true])
+        await store.refresh()
+        XCTAssertNil(store.snapshot?.turn)
+        XCTAssertNil(store.responseStatus, "An external Stop must not leave Sending forever.")
     }
 
     @MainActor func testMalformedReceiptRetainsSameIDAndOtherChatsStillDrain() async throws {
@@ -99,7 +107,7 @@ final class PersistenceTests: XCTestCase {
         try SavedConversation().save()
         let store = ConversationStore()
         defer { store.foreground(false); store.transport?.close() }
-        await store.refresh(); store.speakReplies = false
+        await store.refresh(); if store.speakReplies { store.toggleSpeakReplies() }
         let firstChat = try XCTUnwrap(store.saved.chat)
         store.draft = "Do not duplicate a malformed acknowledgement."
         await store.send()
@@ -128,7 +136,7 @@ final class PersistenceTests: XCTestCase {
         try SavedConversation().save()
         let store = ConversationStore()
         defer { store.foreground(false); store.transport?.close() }
-        await store.refresh(); store.speakReplies = false
+        await store.refresh(); if store.speakReplies { store.toggleSpeakReplies() }
         store.draft = "Wait for cancellation."
         await store.send()
         try await waitForConversation(store) { store.saved.outbox.isEmpty && store.replyActive }
@@ -155,7 +163,7 @@ final class PersistenceTests: XCTestCase {
         try SavedConversation().save()
         let store = ConversationStore()
         defer { store.foreground(false); store.transport?.close(); store.pruneAttachmentFiles() }
-        await store.refresh(); store.speakReplies = false
+        await store.refresh(); if store.speakReplies { store.toggleSpeakReplies() }
         let chat = try XCTUnwrap(store.saved.chat)
         try await store.importAttachment(Data("Keep this file".utf8), name: "notes.txt", type: "text/plain", chat: chat, origin: store.saved.origin)
         let files = store.draftAttachments

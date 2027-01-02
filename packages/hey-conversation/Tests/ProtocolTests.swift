@@ -428,17 +428,17 @@ final class ProtocolTests: XCTestCase {
         _ = try await fixture(["missingQueuedSend": true])
         store.draft = "Keep this until the Mac supports safe sends."
         await store.send()
-        try await waitForConversation(store) { store.notice.contains("Update Hey Boss") && store.snapshot?.queuedSend == nil }
+        try await waitForConversation(store) { store.saved.outbox.first?.error?.contains("Update Hey Boss") == true && store.snapshot?.queuedSend == nil }
         let first = try XCTUnwrap(store.saved.outbox.first)
         XCTAssertNil(store.snapshot?.queuedSend)
         store.draft = "Keep this second message too."
         await store.send()
-        try await waitForConversation(store) { store.notice.contains("Update Hey Boss") }
+        try await waitForConversation(store) { store.saved.outbox.first?.error?.contains("Update Hey Boss") == true }
         let status = try await fixture()
         XCTAssertEqual(status["sendAttempts"] as? Int, 0)
         XCTAssertEqual(store.saved.outbox.first?.id, first.id)
         XCTAssertEqual(store.saved.outbox.count, 2)
-        XCTAssertTrue(store.notice.contains("Update Hey Boss"), store.notice)
+        XCTAssertTrue(store.saved.outbox.first?.error?.contains("Update Hey Boss") == true, store.notice)
         let saved = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
         XCTAssertEqual(saved.outbox.map(\.id), store.saved.outbox.map(\.id))
         await store.removeQueued(first.id, chat: first.chat)
@@ -459,7 +459,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(status["sendAttempts"] as? Int, 0)
         XCTAssertEqual(store.saved.outbox.count, 1)
         XCTAssertEqual(store.saved.outbox.first?.chat, chat)
-        XCTAssertTrue(store.notice.contains("Open the message’s chat") || store.connectionNotice.contains("different conversation"))
+        XCTAssertTrue(store.saved.outbox.first?.error?.contains("Open this chat") == true || store.connectionNotice.contains("different conversation"))
         await store.disconnect()
     }
     @MainActor func testRemovingLostAcknowledgementReconcilesServerQueueBeforeLocalDeletion() async throws {
@@ -862,7 +862,7 @@ final class ProtocolTests: XCTestCase {
         while (store.voiceStarting || store.notice.isEmpty), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertFalse(store.voiceOn)
         XCTAssertFalse(store.voiceStarting)
-        XCTAssertTrue(store.notice.contains("Update Hey Boss"), store.notice)
+        XCTAssertTrue(store.saved.outbox.first?.error?.contains("Update Hey Boss") == true, store.notice)
         let state = try await fixture()
         XCTAssertTrue(state["session"] is NSNull)
         await store.disconnect()
@@ -878,7 +878,7 @@ final class ProtocolTests: XCTestCase {
         while (store.voiceStarting || store.notice.isEmpty), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertFalse(store.voiceOn)
         XCTAssertFalse(store.voiceStarting)
-        XCTAssertTrue(store.notice.contains("Update Hey Boss"), store.notice)
+        XCTAssertTrue(store.saved.outbox.first?.error?.contains("Update Hey Boss") == true, store.notice)
         let state = try await fixture()
         XCTAssertTrue(state["session"] is NSNull)
         await store.disconnect()

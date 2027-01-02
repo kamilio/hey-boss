@@ -169,6 +169,7 @@ async function handler(req,res) {
       chat.messages=replay.messages.slice(0,end);chat.visuals=replay.visuals.filter(v=>v.at<=end);chat.tools=replay.tools.filter(t=>t.at<=end);chat.media=replay.media;revision++;
     }
     if('suggestion'in input){chats.get(selected).suggestion=input.suggestion?{id:'suggested-turn',text:input.suggestion}:null;revision++;}
+    if(input.externalStop){const chat=chats.get(selected);chat.activeTurn=null;chat.turn=null;revision++;}
     if(input.streamReply){chats.get(selected).messages.push({speaker:'Hey Boss',text:'I am checking the connection now.'});revision++;}
     if(input.finishReply){
       const chat=chats.get(selected);chat.activeTurn=null;approval=null;holdReply=false;

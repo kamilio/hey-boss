@@ -2,6 +2,26 @@ import XCTest
 import UIKit
 
 final class ConversationUITests: XCTestCase {
+    @MainActor func testResponseStopPreservesQueuedDraft() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        defer { app.terminate() }
+        try control(["holdReply": true])
+        messageField.tap(); messageField.typeText("Keep working.")
+        app.buttons["primaryComposerAction"].tap()
+        XCTAssertTrue(app.buttons["Stop reply"].waitForExistence(timeout: 10))
+        messageField.tap(); messageField.typeText("Keep this draft after stopping.")
+        XCTAssertEqual(app.buttons["primaryComposerAction"].label, "Queue message")
+        let stop = app.buttons["responseStop"]
+        XCTAssertTrue(stop.isHittable)
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == %@", "Stop reply")).count, 1)
+        stop.tap()
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(messageField.value as? String, "Keep this draft after stopping.")
+        XCTAssertEqual(app.buttons["primaryComposerAction"].label, "Send message")
+        shot("states-12-stop-preserves-draft")
+    }
+
     @MainActor func testPrimaryComposerDeliveryApprovalAndQueueStates() throws {
         continueAfterFailure = false
         _ = try pairFixture()
@@ -24,13 +44,18 @@ final class ConversationUITests: XCTestCase {
         XCTAssertEqual(primary.frame.minX, sendFrame.minX, accuracy: 1)
         XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == %@", "Stop reply")).count, 1)
         shot("states-02-thinking")
+        messageField.typeKey(.return, modifierFlags: .command)
+        XCTAssertEqual(primary.label, "Stop reply", "Command-Return must never invoke Stop.")
         messageField.tap(); messageField.typeText("Check the next route.")
         XCTAssertEqual(primary.label, "Queue message")
+        XCTAssertTrue(app.buttons["responseStop"].isHittable)
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == %@", "Stop reply")).count, 1)
         shot("states-03-draft-queues")
         try control(["longApproval": true])
         XCTAssertTrue(app.buttons["Allow once"].waitForExistence(timeout: 5))
         XCTAssertTrue(messageField.exists)
         XCTAssertEqual(primary.label, "Queue message")
+        XCTAssertTrue(app.buttons["responseStop"].isHittable)
         shot("states-04-approval-with-draft")
         primary.tap()
         let queued = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in primary.label == "Stop reply" }, object: nil)
@@ -60,10 +85,10 @@ final class ConversationUITests: XCTestCase {
         try control(["offline": true])
         messageField.typeText("Keep this offline.")
         primary.tap()
-        XCTAssertTrue(app.staticTexts["Saved on iPhone"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts.matching(identifier: "Saved on iPhone").firstMatch.waitForExistence(timeout: 10))
         shot("states-10-offline")
         try control(["offline": false])
-        XCTAssertTrue(app.staticTexts["Saved on iPhone"].firstMatch.waitForNonExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts.matching(identifier: "Saved on iPhone").firstMatch.waitForNonExistence(timeout: 15))
         app.buttons["startVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["muteVoice"].exists)

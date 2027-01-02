@@ -498,16 +498,6 @@ struct ConversationView: View {
                                     .frame(minHeight: 44).disabled(store.busy)
                             }.accessibilityIdentifier("sendError-" + item.id)
                         }
-                        if let status = store.responseStatus, !voiceActive {
-                            HStack(spacing: 8) {
-                                if ["Sending…", "Thinking…", "Working…", "Stopping…", "Uploading…", "Importing attachments…"].contains(status) {
-                                    if reduceMotion { Image(systemName: "hourglass") }
-                                    else { ProgressView().tint(ConversationColors.muted) }
-                                }
-                                Text(status).font(.footnote)
-                            }.foregroundStyle(ConversationColors.muted)
-                                .accessibilityElement(children: .combine).accessibilityIdentifier("responseStatus")
-                        }
                     }.padding(.horizontal, 20).padding(.vertical, 12)
                         .padding(.bottom, store.before == nil ? 0 : 60)
                         .frame(maxWidth: 768).frame(maxWidth: .infinity)
@@ -561,6 +551,28 @@ struct ConversationView: View {
                         }
                     }
             }.clipped()
+            responseActivity
+        }
+    }
+
+    @ViewBuilder private var responseActivity: some View {
+        if let status = store.responseStatus, !voiceActive {
+            HStack(spacing: 8) {
+                if ["Sending…", "Thinking…", "Working…", "Stopping…", "Uploading…", "Importing attachments…"].contains(status) {
+                    if reduceMotion { Image(systemName: "hourglass") }
+                    else { ProgressView().tint(ConversationColors.muted) }
+                }
+                Text(status).font(.footnote).accessibilityIdentifier("responseStatus")
+                Spacer(minLength: 0)
+                if store.replyActive, !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.draftAttachments.isEmpty || store.importingAttachments {
+                    icon("Stop reply", "stop.fill") { Task { await store.action("cancel") } }
+                        .accessibilityIdentifier("responseStop")
+                        .disabled(store.cancellingTurn != nil)
+                }
+            }.foregroundStyle(ConversationColors.muted)
+                .padding(.horizontal, 20).padding(.vertical, 4)
+                .frame(maxWidth: 768).frame(maxWidth: .infinity)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

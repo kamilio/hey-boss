@@ -491,11 +491,12 @@ final class ConversationStore {
                 next.voiceStamp = stamp
             }
             snapshot = next
+            if let cancellingTurn, next.turn != cancellingTurn { self.cancellingTurn = nil }
             if let pending = awaitingReply[next.chat] {
-                let user = messages.firstIndex { $0.phoneID?.caseInsensitiveCompare(pending) == .orderedSame }
-                if next.queue?.contains(where: { $0.id.caseInsensitiveCompare(pending) == .orderedSame }) == true ||
-                    user.map({ messages.dropFirst($0 + 1).contains { $0.speaker != "You" && !($0.text ?? "").isEmpty } }) == true ||
-                    (user != nil && next.turn?.caseInsensitiveCompare(pending) == .orderedSame && next.canCancel != true && ["idle", "listening"].contains(next.voice.phase)) {
+                // The matching receipt transfers progress to server state, including
+                // empty completion or a Stop from another device that clears turn.
+                if messages.contains(where: { $0.phoneID?.caseInsensitiveCompare(pending) == .orderedSame }) ||
+                    next.queue?.contains(where: { $0.id.caseInsensitiveCompare(pending) == .orderedSame }) == true {
                     awaitingReply[next.chat] = nil
                 }
             }
@@ -631,11 +632,14 @@ final class ConversationStore {
             if !pending.isEmpty { return "Saved on iPhone" }
             return connectionInterrupted ? "Reconnecting to your Mac…" : nil
         }
+        if !pending.isEmpty, saved.outbox.contains(where: { $0.chat == chat && $0.error != nil }) {
+            return "Retry or remove the failed message to continue."
+        }
         if pending.contains(where: { $0.id == uploadingMessage }) { return "Uploading…" }
         if pending.contains(where: { !acknowledged.contains($0.id) }) { return "Sending…" }
         if snapshot?.approval != nil { return "Needs approval" }
-        if snapshot?.paused == true && replyActive { return "Reply paused" }
-        if replyOn && playbackRunning { return "Speaking" }
+        if snapshot?.paused == true && replyInProgress { return "Reply paused" }
+        if snapshot?.voice.phase == "speaking" || (replyOn && playbackRunning) { return "Speaking" }
         if let turn = awaitingReply[chat], snapshot?.turn?.caseInsensitiveCompare(turn) != .orderedSame { return "Sending…" }
         if replyInProgress {
             if snapshot?.tools?.contains(where: { $0.state == "Running" }) == true { return "Working…" }
@@ -899,6 +903,7 @@ final class ConversationStore {
         do {
             let result = try await call(action, fields)
             guard selection == currentSelection, sessionID == requestedSession, transport === currentTransport, !Task.isCancelled else { return }
+            if let cancelledTurn, snapshot?.turn != cancelledTurn { return }
             if (deciding || cancelledTurn != nil), result["stale"] as? Bool == true {
                 refreshing = nil
                 await refresh()
