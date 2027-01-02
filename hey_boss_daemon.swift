@@ -16341,6 +16341,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         if audio?.playbackOnly == true { self.speakReply = false }
         if !stream.isEmpty { finishMessage(stream) }
         self.speakReply = speakReply && !automatic
+        let previousTurn = activeTurn, previousDone = turnDone, previousAccepted = turnAccepted, previousMessage = lastMessage
+        let previousCapture = pendingCapture, previousSelections = selections, previousInterruption = interruptedAfter
+        let previousChats = library.chats, previousViews = turns.arrangedSubviews
         if directory == nil, process != nil, !turnDone { discardingReply = true }
         playedPassages.removeAll(); playingPassage = ""; playingThrough = 0
         turnDone = false; lastMessage = nil; turnAccepted = false
@@ -16353,7 +16356,17 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         activeTurn = phoneID ?? UUID()
         messages[messages.count - 1].phoneID = activeTurn
         rememberTurn()
-        guard save() else { state(.idle, status.stringValue); return false }
+        guard save() else {
+            let failure = status.stringValue
+            messages.removeLast(); rows.removeLast()
+            for view in turns.arrangedSubviews where !previousViews.contains(where: { $0 === view }) { view.removeFromSuperview() }
+            activeTurn = previousTurn; turnDone = previousDone; turnAccepted = previousAccepted; lastMessage = previousMessage
+            pendingCapture = previousCapture; selections = previousSelections; interruptedAfter = previousInterruption
+            if !phonePresentation && input.stringValue.isEmpty { input.stringValue = transcript }
+            library.chats = previousChats; try? writeLibrary(); refreshHistory()
+            state(audio == nil ? .idle : .listening, failure)
+            return false
+        }
         state(.thinking, "Thinking…")
         var question = messageContent(messages.last!)
         if slideState != nil {
@@ -17434,6 +17447,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         guard restoreError == nil else { return false }
         do {
             try FileManager.default.createDirectory(at: saveURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // Nothing fallible may follow the durable message receipt.
+            try writeLibrary()
             if !messages.isEmpty || library.chats.contains(where: { $0.id == selected }) {
                 // Only a relaunch before the next checkpoint sees this notice.
                 let rows = unfinishedWorkspace ? messages + [Message(text: "No final workspace reply was saved.", speaker: "Conversation")] : messages
@@ -17441,7 +17456,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     slideIndex:slideState?["index"] as? Int, slideHighlight:slideState?["highlight"] as? String)
                 try recordChat(saved)
             }
-            try writeLibrary(); return true
+            return true
         } catch { status.isHidden = false; status.stringValue = "Couldn’t save this conversation: " + error.localizedDescription; return false }
     }
     private func apply(_ saved: Saved) {
