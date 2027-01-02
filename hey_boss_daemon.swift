@@ -14342,8 +14342,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private(set) var settings = NSMenuToolbarItem(itemIdentifier: .init("conversation-settings"))
     let input = ConversationComposer()
     private let suggestionText = NSTextField(wrappingLabelWithString: "")
-    private let suggestionHint = NSTextField(labelWithString: "Suggested · Send to use")
-    private lazy var suggestionStrip = NSStackView(views: [suggestionText, suggestionHint])
     private var suggestion: String?
     private var suggestionTurn: UUID?
     private var availableSuggestion: String? {
@@ -14700,11 +14698,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         attachmentStrip.documentView = attachmentRow
         suggestionText.font = .systemFont(ofSize: 13); suggestionText.textColor = .labelColor
         suggestionText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        suggestionHint.font = .systemFont(ofSize: 11); suggestionHint.textColor = .secondaryLabelColor
-        suggestionStrip.orientation = .vertical; suggestionStrip.alignment = .leading; suggestionStrip.spacing = 4
-        suggestionStrip.isHidden = true
-        let entry = NSStackView(views: [attachmentStrip, suggestionStrip, input])
-        suggestionStrip.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
+        suggestionText.isHidden = true
+        let entry = NSStackView(views: [attachmentStrip, suggestionText, input])
         suggestionText.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
         NSLayoutConstraint.activate([
             attachmentRow.leadingAnchor.constraint(equalTo: attachmentStrip.contentView.leadingAnchor),
@@ -15823,7 +15818,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         pauseReply.image = NSImage(systemSymbolName: playbackPaused || canResumeHeldReply ? "play.fill" : "pause.fill", accessibilityDescription: nil)
         pauseReply.toolTip = playbackAction; pauseReply.setAccessibilityLabel(playbackAction)
         let offered = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? availableSuggestion : nil
-        suggestionStrip.isHidden = offered == nil
+        suggestionText.isHidden = offered == nil
         suggestionText.stringValue = offered ?? ""
         send.isEnabled = pauseID == nil && restoreError == nil && terminal == nil && (acceptsTypedMessage || answering) && (!input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || offered != nil)
         send.toolTip = answering && !turnDone ? "Send follow-up after the current tool · Option-click to queue" : phase == .recording ? "Send typed message instead of recording" : "Send message"

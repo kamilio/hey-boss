@@ -514,10 +514,8 @@ struct ConversationView: View {
                 if !currentNotice.isEmpty { notice(currentNotice) }
                 if !voiceActive {
                     if let suggestion = store.suggestedMessage {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(suggestion.text).font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
-                            Text("Suggested · Send to use").font(.caption).foregroundStyle(ConversationColors.muted)
-                        }.accessibilityElement(children: .combine).accessibilityIdentifier("messageSuggestion")
+                        Text(suggestion.text).font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
+                            .accessibilityIdentifier("messageSuggestion")
                         Divider().padding(.vertical, 6)
                     }
                     ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize))
