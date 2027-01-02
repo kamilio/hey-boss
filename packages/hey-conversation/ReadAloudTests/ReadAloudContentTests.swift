@@ -1,6 +1,7 @@
 import XCTest
 import UniformTypeIdentifiers
 import SwiftUI
+import Network
 @testable import HeyConversation
 
 @MainActor final class ReadAloudContentTests: XCTestCase {
@@ -74,13 +75,15 @@ import SwiftUI
     }
 
     func testDownloadsRejectHTTPFailuresNonTextAndOversizedPages() async throws {
-        URLProtocol.registerClass(ReadAloudURLProtocol.self)
-        defer { URLProtocol.unregisterClass(ReadAloudURLProtocol.self) }
+        let server = try ReadAloudHTTPServer()
+        try await server.start()
+        defer { server.listener.cancel() }
+        let base = "http://127.0.0.1:\(try XCTUnwrap(server.listener.port).rawValue)"
         for path in ["denied", "image", "large", "empty"] {
-            do { _ = try await ReadAloudContent.resolve("https://read-aloud.invalid/\(path)"); XCTFail("Invalid page accepted") }
+            do { _ = try await ReadAloudContent.resolve("\(base)/\(path)"); XCTFail("Invalid page accepted") }
             catch { XCTAssertTrue(error is ReadAloudError, "\(error)") }
         }
-        let article = try await ReadAloudContent.resolve("https://read-aloud.invalid/article")
+        let article = try await ReadAloudContent.resolve("\(base)/article")
         XCTAssertTrue(article.text.contains("Readable downloaded article"))
         XCTAssertFalse(article.text.contains("Navigation pollution"))
     }
@@ -113,17 +116,49 @@ import SwiftUI
     }
 }
 
-private final class ReadAloudURLProtocol: URLProtocol {
-    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "read-aloud.invalid" }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() {
-        let path = request.url!.lastPathComponent
-        let html = "<nav>Navigation pollution</nav><article><h1>Readable downloaded article</h1><p>A real article has enough useful prose to read aloud. This paragraph explains the test fixture and provides more than eighty characters of readable content.</p></article>"
-        let headers = ["Content-Type": path == "image" ? "image/png" : "text/html; charset=utf-8", "Content-Length": path == "large" ? "3000000" : String(path == "empty" ? 0 : html.utf8.count)]
-        let response = HTTPURLResponse(url: request.url!, statusCode: path == "denied" ? 403 : 200, httpVersion: "HTTP/1.1", headerFields: headers)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        if path != "empty" { client?.urlProtocol(self, didLoad: Data(html.utf8)) }
-        client?.urlProtocolDidFinishLoading(self)
+private final class ReadAloudHTTPServer {
+    let listener: NWListener
+    init() throws { listener = try NWListener(using: .tcp, on: .any) }
+    private let queue = DispatchQueue(label: "ReadAloudHTTPServer")
+
+    func start() async throws {
+        listener.newConnectionHandler = { [queue] connection in
+            connection.start(queue: queue)
+            Self.receive(connection, data: Data())
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            listener.stateUpdateHandler = { [listener] state in
+                switch state {
+                case .ready:
+                    listener.stateUpdateHandler = nil
+                    continuation.resume()
+                case .failed(let error):
+                    listener.stateUpdateHandler = nil
+                    continuation.resume(throwing: error)
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+        }
     }
-    override func stopLoading() { }
+
+    private static func receive(_ connection: NWConnection, data: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { chunk, _, complete, error in
+            var data = data
+            if let chunk { data.append(chunk) }
+            guard let request = String(data: data, encoding: .utf8), request.contains("\r\n\r\n") else {
+                if complete || error != nil { connection.cancel() }
+                else { receive(connection, data: data) }
+                return
+            }
+            let path = request.components(separatedBy: " ").dropFirst().first ?? ""
+            let html = "<nav>Navigation pollution</nav><article><h1>Readable downloaded article</h1><p>A real article has enough useful prose to read aloud. This paragraph explains the test fixture and provides more than eighty characters of readable content.</p></article>"
+            let body = path == "/empty" ? "" : html
+            let status = path == "/denied" ? "403 Forbidden" : "200 OK"
+            let type = path == "/image" ? "image/png" : "text/html; charset=utf-8"
+            let length = path == "/large" ? 3_000_000 : body.utf8.count
+            let response = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(length)\r\nConnection: close\r\n\r\n\(body)"
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
 }
