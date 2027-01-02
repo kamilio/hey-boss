@@ -72,9 +72,13 @@ async fn serve() -> Result<()> {
                             &model,
                         ),
                     )
-                    .await {
+                    .await
+                    {
                         Ok(Ok(text)) => text.unwrap_or_default(),
-                        Ok(Err(error)) => { eprintln!("Suggestion failed: {error:#}"); String::new() }
+                        Ok(Err(error)) => {
+                            eprintln!("Suggestion failed: {error:#}");
+                            String::new()
+                        }
                         Err(_) => String::new(),
                     };
                     let _ = emit(json!({"Suggestion":{"message":id,"text":text}}));
