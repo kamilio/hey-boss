@@ -7632,6 +7632,7 @@ func auditConversation(_ root: String) {
     ui.listenNext.performClick(nil)
     precondition(ui.phase == .listening && ui.audio === audio && !audio.player.isPlaying)
     // Hold a streamed reply open long enough to speak over it.
+    ui.stopCurrentReply()
     ui.input.stringValue = "Tell me more."; ui.sendTyped(); ui.reply?.cancel()
     let pending = try! ui.phone(JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"state"}"#.utf8)))
     ui.event(["InputAccepted": ["message": pending["turn"] as! String]])
