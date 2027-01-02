@@ -1108,7 +1108,6 @@ final class ConversationStore {
             notice = pausedNotice
         } else if !paused, captureLimitReached, !microphoneMuted, pendingMute == nil {
             if notice.isEmpty || notice == pausedNotice { notice = resumedNotice }
-            UIAccessibility.post(notification: .announcement, argument: resumedNotice)
         }
         captureLimitReached = paused
     }
