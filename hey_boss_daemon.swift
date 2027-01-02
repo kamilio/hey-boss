@@ -14281,9 +14281,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 old.speakReply = false; old.spokenQueue.removeAll()
             }
             if let (label, _) = old.lit { old.highlight(label, nil) }
-            if let sheet = old.approvalSheet, sheet.window.sheetParent != nil {
-                old.approvalSheet = nil; old.window.endSheet(sheet.window)
-            }
             old.caption.orderOut(nil); old.caption.imagePanel.orderOut(nil); old.backgroundEscape = nil
             if let audio {
                 audio.stopPlayback()
@@ -14376,11 +14373,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var suggestionTurn: UUID?
     private var availableSuggestion: String? {
         guard turnDone, phase == .idle, pauseID == nil, restoreError == nil, terminal == nil,
-              approvalSheet == nil, queuedMessages.isEmpty, pendingCapture == nil, selections.isEmpty else { return nil }
+              approvals.isEmpty, queuedMessages.isEmpty, pendingCapture == nil, selections.isEmpty else { return nil }
         return suggestion
     }
     let send = NSButton()
-    let stopReply = NSButton(title: "Stop", target: nil, action: nil)
+    let responseStop = NSButton()
     let queueMenu = NSPopUpButton(frame: .zero, pullsDown: true)
     let scroll = NSScrollView()
     let turns = FlippedStack()
@@ -14447,7 +14444,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         guard restoreError == nil, !text.isEmpty, time.isFinite else { return nil }
         if let chat, chat != selected || voiceStatus["selection_chat"] == nil { return nil }
         selections.append(Selection(time: time, source: source, text: text))
-        save()
+        save(); updateComposerActions()
         return selections.count
     }
     private func refreshAttachments() {
@@ -14489,7 +14486,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     @objc private func removeAttachment(_ sender: NSButton) {
         if sender.tag == -1 { pendingCapture = nil }
         else if selections.indices.contains(sender.tag) { selections.remove(at: sender.tag) }
-        save()
+        save(); updateComposerActions()
     }
     @objc private func inspectAttachment(_ sender: NSButton) {
         if sender === contextChip { inspectCapture(sender); return }
@@ -14601,6 +14598,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     var writer: FileHandle?
     var approvals: [(String, String?, [String: Any])] = []
     var approvalSheet: NSAlert? { didSet { phoneChanged() } }
+    private var approvalView: NSBox?
     let cli: String
     private let transcription = Transcription()
     private(set) var backgroundEscape: GlobalShortcut?
@@ -14634,6 +14632,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     // Wall-clock word endings, in the same clock as the selection gesture.
     private var wordEnds: [(time: TimeInterval, offset: Int)] = []
     private var transcriptionID: UUID?
+    #if HEY_BOSS_AUDIT
+    var auditTranscribing: Bool { transcriptionID != nil }
+    #endif
     private var playedPassages = [String]()
     private var playingPassage = ""
     private var playingThrough = 0
@@ -14693,6 +14694,14 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         send.bezelStyle = .accessoryBarAction; send.isBordered = false
         send.image = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: "Send message")?.withSymbolConfiguration(.init(pointSize: 23, weight: .medium))
         send.contentTintColor = .labelColor; send.target = self; send.action = #selector(sendTyped)
+        responseStop.image = NSImage(systemSymbolName: "stop.circle", accessibilityDescription: nil)
+        responseStop.symbolConfiguration = .init(pointSize: 18, weight: .regular)
+        responseStop.imagePosition = .imageOnly; responseStop.isBordered = false
+        responseStop.contentTintColor = .secondaryLabelColor
+        responseStop.toolTip = "Stop reply"; responseStop.setAccessibilityLabel("Stop reply")
+        responseStop.target = self; responseStop.action = #selector(stopCurrentReply)
+        responseStop.widthAnchor.constraint(equalToConstant: 32).isActive = true
+        responseStop.heightAnchor.constraint(equalToConstant: 32).isActive = true
         status.font = .systemFont(ofSize: 12, weight: .medium); status.textColor = .secondaryLabelColor
         listenNext.bezelStyle = .accessoryBarAction; listenNext.controlSize = .small
         listenNext.imagePosition = .imageOnly
@@ -14704,21 +14713,16 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         endVoice.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
         endVoice.toolTip = "End voice"; endVoice.setAccessibilityLabel("End voice")
         endVoice.target = self; endVoice.action = #selector(stopVoice)
-        stopReply.bezelStyle = .accessoryBarAction; stopReply.controlSize = .small
-        stopReply.imagePosition = .imageOnly
-        stopReply.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: nil)
-        stopReply.toolTip = "Stop reply"; stopReply.setAccessibilityLabel("Stop reply")
-        stopReply.target = self; stopReply.action = #selector(stopCurrentReply)
         queueMenu.bezelStyle = .accessoryBar; queueMenu.controlSize = .small
-        for control in [muteMic, pauseReply, stopReply, listenNext, endVoice, send] {
+        for control in [muteMic, pauseReply, listenNext, endVoice, send] {
             control.isBordered = false
             control.widthAnchor.constraint(equalToConstant: 32).isActive = true
             control.heightAnchor.constraint(equalToConstant: 32).isActive = true
         }
-        for control in [muteMic, pauseReply, stopReply, listenNext, endVoice] {
+        for control in [muteMic, pauseReply, listenNext, endVoice] {
             control.symbolConfiguration = .init(pointSize: 14, weight: .regular)
         }
-        let voiceStatus = NSStackView(views: [status, queueMenu, muteMic, pauseReply, listenNext, stopReply, endVoice, send])
+        let voiceStatus = NSStackView(views: [status, queueMenu, muteMic, pauseReply, listenNext, endVoice, send])
         voiceStatus.alignment = .centerY; voiceStatus.spacing = 2
         meter.target = self; meter.action = #selector(toggle)
         speakRepliesButton.bezelStyle = .accessoryBarAction; speakRepliesButton.isBordered = false
@@ -15260,7 +15264,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 "queuedSend":true, "serverQueue":true, "queuePaused":queuePaused, "turn":activeTurn?.uuidString ?? NSNull(),
                 "suggestion":availableSuggestion.flatMap { text in activeTurn.map { ["id":$0.uuidString,"text":text] } } ?? NSNull(),
                 "queue":queuedMessages.map { ["id":$0.id.uuidString,"text":$0.text,"files":($0.files ?? []).map(\.payload)] as [String:Any] },
-                "canCancel":restoreError == nil && pauseID == nil && terminal == nil && (answering || approvalSheet != nil), "canSend":restoreError == nil]
+                "canCancel":restoreError == nil && pauseID == nil && terminal == nil && replyActive, "canSend":restoreError == nil]
             result.merge(phoneVoiceState(owns: owns)) { _, new in new }
             if owns && canListenNext { result["interruptLabel"] = turnDone ? "Skip reading" : "Interrupt reply" }
             if let alert = approvalSheet, let id = approvals.first?.0 {
@@ -15324,12 +15328,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return [:]
         }
         if p.action == "allow" || p.action == "decline" {
-            guard p.chat == selected, approvalSheet != nil, let id = approvals.first?.0, p.text == id else {
+            guard p.chat == selected, let id = approvals.first?.0, p.text == id else {
                 return ["chat":selected.uuidString, "stale":true]
             }
-            if let alert = approvalSheet, alert.window.sheetParent != nil {
-                window.endSheet(alert.window, returnCode:p.action == "allow" ? .alertSecondButtonReturn : .alertFirstButtonReturn)
-            } else { resolveApproval(id, allow:p.action == "allow") }
+            resolveApproval(id, allow:p.action == "allow")
             return [:]
         }
         // A retry may arrive after the answer started, another chat opened, or a relaunch.
@@ -15364,8 +15366,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 if let orientation = p.orientation, orientation == "portrait" || orientation == "landscape" {
                     phoneOrientation = orientation
                 }
-                if pauseID != nil || terminal != nil || approvalSheet != nil || phase == .recording || !(acceptsTypedMessage || answering)
-                    || !queuedMessages.isEmpty || (p.action == "queue" && answering && !turnDone) {
+                if pauseID != nil || terminal != nil || replyActive || phase == .recording || !acceptsTypedMessage
+                    || !queuedMessages.isEmpty {
                     guard let id = p.message else { throw StorageError(description: "A queued message needs an ID.") }
                     if !library.chats.contains(where: { $0.id == selected }) {
                         library.chats.insert(Chat(id:selected,title:"New chat",workspace:directory?.lastPathComponent ?? modelName,updated:Date()),at:0)
@@ -15374,7 +15376,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     guard save() else { queuedMessages.removeLast(); throw StorageError(description: status.stringValue) }
                     if owns, audio?.playbackOnly == true, p.speakReply == true { spokenQueue.insert(id) }
                     updateComposerActions()
-                    if !answering || turnDone { resumeQueued() }
+                    if !replyActive { resumeQueued() }
                     return ["accepted":id.uuidString]
                 }
                 guard beginSession() else { throw StorageError(description: status.stringValue) }
@@ -15810,6 +15812,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         } catch { state(.idle, error.localizedDescription); return false }
     }
     private var answering: Bool { phase == .thinking || phase == .speaking }
+    private var replyActive: Bool { answering || heldReply || !approvals.isEmpty }
     private var activeTurn: UUID? { didSet { phoneChanged() } }
     private var turnAccepted = false
     private var canListenNext: Bool {
@@ -15859,15 +15862,24 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let playbackAction = playbackPaused || canResumeHeldReply ? "Resume reply" : "Pause reply"
         pauseReply.image = NSImage(systemSymbolName: playbackPaused || canResumeHeldReply ? "play.fill" : "pause.fill", accessibilityDescription: nil)
         pauseReply.toolTip = playbackAction; pauseReply.setAccessibilityLabel(playbackAction)
-        let offered = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? availableSuggestion : nil
+        let offered = input.stringValue.isEmpty ? availableSuggestion : nil
         if input.placeholderString != offered {
             input.placeholderString = offered
             input.invalidateIntrinsicContentSize()
         }
-        send.isEnabled = pauseID == nil && restoreError == nil && terminal == nil && (acceptsTypedMessage || answering) && (!input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || offered != nil)
-        send.toolTip = answering && !turnDone ? "Send follow-up after the current tool · Option-click to queue" : phase == .recording ? "Send typed message instead of recording" : "Send message"
-        if offered != nil { send.toolTip = "Send suggested message" }
-        stopReply.isHidden = !answering && !heldReply && approvalSheet == nil
+        let payload = !input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingCapture?.text?.isEmpty == false || !selections.isEmpty
+        let stopping = replyActive && !payload && offered == nil
+        let primaryAction = stopping ? #selector(stopCurrentReply) : #selector(sendTyped)
+        if send.action != primaryAction {
+            send.action = primaryAction
+            send.image = NSImage(systemSymbolName: stopping ? "stop.circle.fill" : "arrow.up.circle.fill", accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 23, weight: .medium))
+        }
+        send.isEnabled = pauseID == nil && restoreError == nil && terminal == nil && (acceptsTypedMessage || replyActive) && (stopping || payload || offered != nil)
+        send.toolTip = stopping ? "Stop reply" : offered != nil ? "Send suggested message" : replyActive || !queuedMessages.isEmpty ? "Queue message" : "Send message"
+        if replyActive && payload {
+            if responseStop.superview == nil { turns.addArrangedSubview(responseStop) }
+            responseStop.isEnabled = pauseID == nil && restoreError == nil && terminal == nil
+        } else { responseStop.removeFromSuperview() }
         queueMenu.isHidden = queuedMessages.isEmpty
         queueMenu.removeAllItems(); queueMenu.addItem(withTitle: "\(queuedMessages.count)")
         queueMenu.item(at: 0)?.image = NSImage(systemSymbolName: "square.stack", accessibilityDescription: nil)
@@ -15940,10 +15952,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         state(.listening, "Listening")
     }
     @objc func sendTyped() {
-        guard pauseID == nil, restoreError == nil, terminal == nil, acceptsTypedMessage || answering else { return }
-        let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? availableSuggestion ?? input.stringValue : input.stringValue
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, beginSession() else { return }
-        if NSApp.currentEvent?.modifierFlags.contains(.option) == true, answering && !turnDone || !queuedMessages.isEmpty {
+        guard pauseID == nil, restoreError == nil, terminal == nil, acceptsTypedMessage || replyActive else { return }
+        let text = input.stringValue.isEmpty ? availableSuggestion ?? input.stringValue : input.stringValue
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingCapture?.text?.isEmpty == false || !selections.isEmpty else { return }
+        guard beginSession() else { return }
+        if replyActive || !queuedMessages.isEmpty {
             let queued = QueuedMessage(id: UUID(), text: Self.referencedTranscript(text, ends: [], selections: selections), capture: pendingCapture)
             queuedMessages.append(queued)
             let oldCapture = pendingCapture, oldSelections = selections
@@ -15951,7 +15964,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             guard save() else { queuedMessages.removeLast(); input.stringValue = text; pendingCapture = oldCapture; selections = oldSelections; return }
             if speakReplies { spokenQueue.insert(queued.id) }
             updateComposerActions()
-            if !answering || turnDone { resumeQueued() }
+            if !replyActive { resumeQueued() }
             return
         }
         if phase == .recording { discardPendingSpeech() }
@@ -15963,6 +15976,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     @objc func stopCurrentReply() {
         suggestion = nil; suggestionTurn = nil
         queuePaused = true
+        if heldReply { discardPendingSpeech() }
         interruptPlayback(); heldReply = false
         cancelTurn()
         turnDone = true
@@ -15986,7 +16000,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private func drainQueue() {
         guard !queuePaused, pauseID == nil, restoreError == nil, terminal == nil, approvalSheet == nil,
-              acceptsTypedMessage, phase != .recording, let next = queuedMessages.first,
+              !replyActive, acceptsTypedMessage, phase != .recording, let next = queuedMessages.first,
               next.phone == true || (input.stringValue.isEmpty && pendingCapture == nil && selections.isEmpty),
               beginSession() else { return }
         interruptPlayback()
@@ -16257,12 +16271,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private func placeTurn(_ view: NSView) {
         if let index = insertion {
             turns.insertArrangedSubview(view, at: index); insertion = index + 1
-        } else if let index = turns.arrangedSubviews.firstIndex(where: { $0 === waiting }) {
+        } else if let index = turns.arrangedSubviews.firstIndex(where: { $0 === waiting || $0 === responseStop }) {
             turns.insertArrangedSubview(view, at: index)
         } else { turns.addArrangedSubview(view) }
     }
     private func updateWaiting() {
-        let visible = phase == .thinking && !turnDone && messageLabel == nil && lastMessage == nil
+        let visible = phase == .thinking && !turnDone && messageLabel == nil && approvals.isEmpty && pauseID == nil && !heldReply && !playbackPaused
         if visible, waiting.superview == nil {
             let follow = atEndOfChat
             turns.addArrangedSubview(waiting)
@@ -16364,7 +16378,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             pendingCapture = previousCapture; selections = previousSelections; interruptedAfter = previousInterruption
             if !phonePresentation && input.stringValue.isEmpty { input.stringValue = transcript }
             library.chats = previousChats; try? writeLibrary(); refreshHistory()
-            state(audio == nil ? .idle : .listening, failure)
+            state(audio == nil || audio?.playbackOnly == true ? .idle : .listening, failure)
             return false
         }
         state(.thinking, "Thinking…")
@@ -16607,6 +16621,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private func finishMessage(_ text: String) {
         stream = text; publish(final: true); lastMessage = text
         stream = ""; published = ""; messageLabel = nil; narratedItems.removeAll(); publishedCueCount = 0
+        updateWaiting()
     }
     private func finishTurn(_ text: String) {
         if let key = t3Processing {
@@ -17175,7 +17190,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         case "RequestCancelled":
             let showing = approvals.first?.0 == id
             approvals.removeAll { $0.0 == id }
-            if showing, let sheet = approvalSheet { approvalSheet = nil; window.endSheet(sheet.window); presentApproval() }
+            if showing {
+                approvalSheet = nil; approvalView?.removeFromSuperview(); approvalView = nil
+                presentApproval()
+            }
         case "TurnCompleted":
             if data["status"] as? String == "Completed" {
                 finishTurn(data["output"] as? String ?? "")
@@ -17282,8 +17300,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         alert.addButton(withTitle: "Done"); alert.beginSheetModal(for: window)
     }
     func presentApproval() {
-        guard foreground || phonePresentation else { state(.thinking, "Approval needed"); return }
-        guard approvalSheet == nil else { return }
+        guard approvalSheet == nil || (foreground && !phonePresentation && approvalView == nil) else { return }
         guard let (id,kind,params) = approvals.first else { state(phase, voiceStatus["message"] as! String); return }
         let alert = NSAlert(); approvalSheet = alert; alert.messageText = "Allow this Codex action?"
         if kind == "mcpServer/elicitation/request" {
@@ -17301,17 +17318,43 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
             alert.accessoryView = detailView(parts.joined(separator: "\n\n"))
         }
-        alert.addButton(withTitle: "Decline"); alert.addButton(withTitle: "Allow once")
-        if !phonePresentation {
-            alert.beginSheetModal(for: window) { [weak self] result in
-                guard let self, self.approvalSheet === alert else { return }
-                self.resolveApproval(id, allow:result == .alertSecondButtonReturn)
+        if foreground && !phonePresentation {
+            let card = NSBox(); card.boxType = .custom; card.cornerRadius = 12
+            card.fillColor = .controlBackgroundColor; card.borderColor = .separatorColor; card.borderWidth = 0.5
+            card.contentViewMargins = NSSize(width: 12, height: 12)
+            let column = NSStackView(); column.orientation = .vertical; column.alignment = .leading; column.spacing = 8
+            card.contentView = column
+            let heading = NSTextField(wrappingLabelWithString: alert.messageText)
+            heading.font = .systemFont(ofSize: 13, weight: .semibold); column.addArrangedSubview(heading)
+            if !alert.informativeText.isEmpty {
+                let reason = NSTextField(wrappingLabelWithString: alert.informativeText)
+                reason.font = .systemFont(ofSize: 12); reason.textColor = .secondaryLabelColor
+                column.addArrangedSubview(reason); reason.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
             }
+            if let detail = alert.accessoryView {
+                column.addArrangedSubview(detail); detail.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+                let text = ((detail as? NSScrollView)?.documentView as? NSTextView)?.string ?? ""
+                detail.heightAnchor.constraint(equalToConstant: min(120, max(40, CGFloat(text.components(separatedBy: .newlines).count) * 16))).isActive = true
+            }
+            let choices = NSStackView(); choices.spacing = 8
+            for (tag, title) in ["Decline", "Allow once"].enumerated() {
+                let button = NSButton(title: title, target: self, action: #selector(decideApproval(_:)))
+                button.bezelStyle = .rounded; button.controlSize = .small
+                button.tag = tag; button.cell?.representedObject = id; choices.addArrangedSubview(button)
+            }
+            column.addArrangedSubview(choices)
+            approvalView = card; placeTurn(card); card.widthAnchor.constraint(equalTo: turns.widthAnchor).isActive = true
+            revealLatest()
         }
         state(phase, "Waiting for approval")
     }
+    @objc private func decideApproval(_ sender: NSButton) {
+        guard let id = sender.cell?.representedObject as? String else { return }
+        resolveApproval(id, allow: sender.tag == 1)
+    }
     private func resolveApproval(_ id: String, allow: Bool) {
         guard approvals.first?.0 == id else { return }
+        approvalView?.removeFromSuperview(); approvalView = nil
         approvalSheet = nil; approvals.removeFirst()
         do { try write(["decision":id,"allow":allow]); presentApproval() } catch { workspaceFailed(error.localizedDescription) }
     }
@@ -17369,7 +17412,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private func dismissApprovals() {
         approvals.removeAll()
-        if let sheet = approvalSheet { approvalSheet = nil; window.endSheet(sheet.window) }
+        approvalSheet = nil; approvalView?.removeFromSuperview(); approvalView = nil
     }
     func handleSessionRequest(_ request: Request) -> [String: Any] {
         if request.command == "conversation_pause", let id = pauseSession() {

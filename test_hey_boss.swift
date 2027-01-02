@@ -14,6 +14,9 @@ func audit() {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_MESSAGE_STATES"] {
+        app.finishLaunching(); try! auditMessageStates(path); return
+    }
     if let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SYNTHESIS_INTERRUPTION"] {
         app.finishLaunching(); try! auditSynthesisInterruption(path); return
     }
@@ -7294,7 +7297,7 @@ func auditConversation(_ root: String) {
         precondition(preparing.phase == .listening && preparing.audio === voice && preparing.rows.last?.stringValue.contains("pineapple") == true)
         preparing.respond("Hello"); preparing.input.stringValue = "Follow-up draft"
         preparing.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: preparing.input))
-        precondition(!preparing.listenNext.isHidden && preparing.listenNext.accessibilityLabel() == "Speak now" && preparing.send.isEnabled && preparing.send.toolTip == "Send follow-up after the current tool · Option-click to queue")
+        precondition(!preparing.listenNext.isHidden && preparing.listenNext.accessibilityLabel() == "Speak now" && preparing.send.isEnabled && preparing.send.toolTip == "Queue message")
         preparing.receive(.began); preparing.receive(.pcm(preRoll))
         precondition(preparing.phase == .recording && preparing.recording == preRoll && preparing.audio === voice && !voice.stopped && preparing.reply != nil,
                      "Keep the pending reply until the interruption is transcribed")
@@ -7354,10 +7357,10 @@ func auditConversation(_ root: String) {
     wait("first streamed word") { ui.phase == .speaking && highlighted() != nil }
     precondition(ui.caption.isVisible && !ui.caption.isKeyWindow && ui.caption.line.stringValue.contains(highlighted()!))
     precondition(!ui.listenNext.isHidden && ui.listenNext.accessibilityLabel() == "Speak now")
-    precondition(!ui.send.isEnabled, "An empty draft cannot be sent")
+    precondition(ui.send.isEnabled && ui.send.toolTip == "Stop reply", "An empty draft offers Stop during playback")
     ui.input.stringValue = "Follow-up draft"
     ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.input))
-    precondition(ui.send.isEnabled && ui.send.toolTip == "Send follow-up after the current tool · Option-click to queue", "Typed input offers follow-up and queue actions during a reply")
+    precondition(ui.send.isEnabled && ui.send.toolTip == "Queue message", "Typed input queues during a reply")
     precondition(ui.meter.phase == .speaking && audio.readerVoice != nil && ui.rows.last!.stringValue == opening)
     ui.event(["TextDelta": ["text": "**early words** can play while the rest is still arriving.\n\nAnother paragraph"]])
     precondition(ui.rows.last!.stringValue.contains("The early words"))
@@ -7371,7 +7374,7 @@ func auditConversation(_ root: String) {
     ui.event(["Message": ["text": full]])
     ui.event(["TurnCompleted": ["status": "Completed", "output": full]])
     precondition(ui.listenNext.accessibilityLabel() == "Speak now")
-    precondition(ui.send.isEnabled, "A typed follow-up can skip the remaining playback once the answer is complete")
+    precondition(ui.send.isEnabled && ui.send.toolTip == "Queue message", "A typed follow-up preserves remaining playback once the answer is complete")
     ui.input.stringValue = ""
     ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.input))
     wait("second paragraph highlight") { highlighted() == "Another" }
@@ -7840,13 +7843,16 @@ func auditWorkspaceChat(_ root: String) {
     while original.isRunning && Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.03)) }
     precondition(!original.isRunning, "Switching folders must stop the previous Codex process.")
     let decisions = Pipe(); ui.writer = decisions.fileHandleForWriting
+    func approvalButtons(_ view: NSView) -> [NSButton] {
+        (view as? NSButton).map { [$0] } ?? view.subviews.flatMap { approvalButtons($0) }
+    }
     func request(_ id: String) {
         ui.event(["Approval":["id":id,"payload":["params":["command":"pwd","reason":"Inspect the selected folder."]]]])
         precondition(ui.approvalSheet?.informativeText == "Inspect the selected folder.")
     }
     ui.event(["Approval":["id":"form","kind":"mcpServer/elicitation/request","payload":["params":["serverName":"fixture","message":"Allow access to the test page?","_meta":["private":"metadata"],"requestedSchema":["type":"object"]]]]])
     let form = ui.approvalSheet!
-    precondition(form.informativeText == "Requested by fixture" && form.buttons.first?.title == "Decline")
+    precondition(form.informativeText == "Requested by fixture" && ui.window.attachedSheet == nil && approvalButtons(ui.turns).contains { $0.title == "Decline" })
     precondition(((form.accessoryView as? NSScrollView)?.documentView as? NSTextView)?.string == "Allow access to the test page?", "Show only the server and the actual tool question")
     ui.event(["RequestCancelled":["id":"form"]])
     request("expired"); ui.event(["RequestCancelled":["id":"expired"]])
@@ -7854,8 +7860,8 @@ func auditWorkspaceChat(_ root: String) {
     request("finishing"); request("queued")
     ui.event(["TurnCompleted":["status":"Completed","output":"Done"]])
     precondition(ui.approvalSheet == nil && ui.approvals.isEmpty, "A finished turn must dismiss every outstanding decision")
-    for (id, response) in [("declined", NSApplication.ModalResponse.alertFirstButtonReturn), ("accepted", .alertSecondButtonReturn)] {
-        request(id); ui.window.endSheet(ui.approvalSheet!.window, returnCode: response)
+    for (id, title) in [("declined", "Decline"), ("accepted", "Allow once")] {
+        request(id); approvalButtons(ui.turns).first { $0.title == title }!.performClick(nil)
         let deadline = Date().addingTimeInterval(2)
         while ui.approvalSheet != nil && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
         precondition(ui.approvalSheet == nil)
@@ -8378,6 +8384,211 @@ func auditSolChat(_ root: String) {
 #endif
 
 @available(macOS 26, *)
+func auditMessageStates(_ path: String) throws {
+    let root = URL(fileURLWithPath: path)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    var wires: [Pipe] = []
+    func make(_ name: String) -> VoiceConversation {
+        let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent(name + "/current.json"))
+        let wire = Pipe(); wires.append(wire); chat.process = Process(); chat.writer = wire.fileHandleForWriting
+        return chat
+    }
+    func request(_ action: String, _ fields: [String:Any] = [:]) throws -> PhoneRequest {
+        try JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: fields.merging(["action":action]) { _, new in new }))
+    }
+    func state(_ chat: VoiceConversation) throws -> [String:Any] { try chat.phone(request("state")) }
+    func waiting(_ chat: VoiceConversation) -> Bool { chat.turns.arrangedSubviews.contains { $0 is ConversationWaiting } }
+    func draft(_ chat: VoiceConversation, _ text: String) {
+        chat.input.stringValue = text
+        chat.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: chat.input))
+    }
+    let chat = make("states")
+    let target = try state(chat)["chat"] as! String, turn = UUID().uuidString
+    _ = try chat.phone(request("send", ["chat":target, "message":turn, "text":"First question"]))
+    precondition(waiting(chat) && chat.send.isEnabled && chat.send.toolTip == "Stop reply", "A saved send must immediately show pending feedback and Stop")
+    chat.sendTyped()
+    precondition(try! state(chat)["turn"] as? String == turn && chat.phase == .thinking, "Empty Return must not Stop")
+    draft(chat, " \n")
+    precondition(chat.send.isEnabled && chat.send.toolTip == "Stop reply")
+    chat.sendTyped()
+    precondition(try! state(chat)["turn"] as? String == turn && chat.phase == .thinking, "Whitespace Return must not Stop")
+    draft(chat, "Follow up")
+    precondition(chat.send.toolTip == "Queue message" && chat.responseStop.superview != nil)
+    chat.sendTyped()
+    precondition((try! state(chat)["queue"] as! [[String:Any]]).count == 1 && chat.input.stringValue.isEmpty)
+    precondition(chat.responseStop.superview == nil && chat.send.toolTip == "Stop reply", "Exactly one Stop belongs to the current composer state")
+    precondition(try! state(chat)["turn"] as? String == turn && chat.conversationHistory.count == 1)
+    chat.event(["AgentAccepted":["message":turn]])
+    chat.event(["TextDelta":["text":"Checking the details."]])
+    precondition(!waiting(chat), "Streaming text replaces waiting feedback")
+    chat.event(["Message":["text":"Checking the details."]])
+    precondition(waiting(chat), "An intermediate message must not hide remaining work")
+    chat.event(["ToolStarted":["id":"tool", "input":["command":"true"]]])
+    precondition(waiting(chat))
+    chat.event(["ToolCompleted":["id":"tool", "output":["aggregatedOutput":"Done"], "failed":false]])
+    precondition(waiting(chat), "Tool completion is not turn completion")
+    let pause = chat.pauseSession()!
+    precondition(!waiting(chat)); precondition(chat.resumeSession(pause)); precondition(waiting(chat))
+    chat.event(["Approval":["id":"permission", "payload":["params":["reason":"Test permission"]]]])
+    precondition(!waiting(chat) && (try! state(chat)["approval"] as? [String:Any])?["id"] as? String == "permission")
+    _ = try chat.phone(request("allow", ["chat":target, "text":"permission"]))
+    precondition(waiting(chat) && chat.approvals.isEmpty)
+    chat.event(["TextDelta":["text":"Final answer"]])
+    precondition(!waiting(chat))
+    chat.event(["TurnCompleted":["status":"Completed", "output":"Final answer"]])
+    precondition(!waiting(chat))
+    let deadline = Date().addingTimeInterval(2)
+    while chat.conversationHistory.last?["content"] != "Follow up" && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    precondition(chat.conversationHistory.last?["content"] == "Follow up" && waiting(chat))
+    chat.event(["TurnCompleted":["status":"Completed", "output":"Done"]])
+    let suggestionTurn = try state(chat)["turn"] as! String
+    chat.event(["Suggestion":["message":suggestionTurn, "text":"Suggested next message"]])
+    draft(chat, " ")
+    precondition(chat.input.placeholderString == nil && !chat.send.isEnabled)
+    chat.sendTyped()
+    precondition(chat.phase == .idle, "Whitespace must not submit a suggestion")
+    draft(chat, "")
+    precondition(chat.input.placeholderString == "Suggested next message" && chat.send.isEnabled)
+    chat.state(.speaking, "Speaking") // Completed generation still has spoken output to finish.
+    let speakingTurn = try state(chat)["turn"] as! String
+    _ = try chat.phone(request("send", ["chat":target, "message":UUID().uuidString, "text":"After speech"]))
+    precondition(chat.phase == .speaking && (try! state(chat)["queue"] as! [[String:Any]]).count == 1)
+    precondition(try! state(chat)["turn"] as? String == speakingTurn, "Queue must preserve a completed reply still being spoken")
+    chat.stop("Finished")
+    print("PASS immediate pending, streaming/preamble/tools, pause/approval, queue order, raw draft suggestions, empty Return, and completed spoken reply")
+
+    for failure in ["library", "journal"] {
+        let failed = make(failure)
+        let id = try state(failed)["chat"] as! String, message = UUID().uuidString
+        let blocked = root.appendingPathComponent(failure + "/" + (failure == "library" ? "current.json" : id + ".jsonl"))
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+        let send = try request("send", ["chat":id, "message":message, "text":"Retry the same message"])
+        precondition((try? failed.phone(send)) == nil)
+        precondition(failed.conversationHistory.isEmpty && failed.rows.isEmpty && !waiting(failed))
+        try FileManager.default.removeItem(at: blocked)
+        precondition(try! failed.phone(send)["accepted"] as? String == message)
+        precondition(failed.phase == .thinking && waiting(failed), "Retry must start a reply, not merely acknowledge a stranded receipt")
+        precondition(try! failed.phone(send)["accepted"] as? String == message)
+        precondition(failed.conversationHistory.count == 1)
+        let restored = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent(failure + "/current.json"))
+        precondition(restored.conversationHistory.count == 1)
+        failed.stop("Finished")
+    }
+    let typed = make("typed-save")
+    precondition(typed.addSelection(chat:nil, time:0, source:"Selection", text:"Keep this context") == 1)
+    let typedID = try state(typed)["chat"] as! String
+    let blocked = root.appendingPathComponent("typed-save/" + typedID + ".jsonl")
+    try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+    draft(typed, "Keep this draft"); typed.sendTyped()
+    precondition(typed.input.stringValue == "Keep this draft" && typed.conversationHistory.isEmpty)
+    try FileManager.default.removeItem(at: blocked)
+    typed.sendTyped()
+    precondition(typed.conversationHistory.last?["content"]?.contains("Keep this context") == true)
+    typed.stop("Finished")
+    let context = make("context-only")
+    precondition(context.addSelection(chat:nil, time:0, source:"Selection", text:"Selected context alone") == 1)
+    draft(context, "")
+    precondition(context.send.isEnabled && context.send.toolTip == "Send message")
+    context.sendTyped()
+    precondition(context.conversationHistory.last?["content"]?.contains("Selected context alone") == true)
+    precondition(context.addSelection(chat:nil, time:1, source:"Selection", text:"Queued context alone") == 1)
+    draft(context, "")
+    precondition(context.send.isEnabled && context.send.toolTip == "Queue message")
+    context.sendTyped()
+    precondition((try! state(context)["queue"] as! [[String:Any]]).first?["text"] as? String == "[1]\n\n[1] Selection\nQueued context alone")
+    context.stop("Finished")
+    let capture = make("capture-only")
+    precondition(capture.selectDirectory(nil, capture: .init(source:"Window", text:"Captured context alone")))
+    let captureWire = Pipe(); wires.append(captureWire); capture.process = Process(); capture.writer = captureWire.fileHandleForWriting
+    precondition(capture.send.isEnabled && capture.send.toolTip == "Send message")
+    capture.sendTyped()
+    precondition(capture.conversationHistory.last?["content"]?.contains("Captured context alone") == true)
+    capture.stop("Finished")
+    print("PASS failed library/journal writes restore drafts/context and retry one durable receipt with generation")
+
+    for decoding in [false, true] {
+        let held = make(decoding ? "held-decoding" : "held-recording")
+        let id = try state(held)["chat"] as! String
+        _ = try held.phone(request("send", ["chat":id, "message":UUID().uuidString, "text":"Keep answering"]))
+        let audio = ReviewAudio(); audio.phoneSession = UUID(); held.audio = audio
+        held.listenForNextTurn()
+        precondition(held.phase == .listening && (try! state(held)["canCancel"] as? Bool) == true)
+        held.receive(.began); held.receive(.pcm(Data(repeating: 0, count: 640)))
+        precondition(held.phase == .recording && held.recording != nil)
+        if decoding {
+            held.receive(.ended)
+            precondition(held.phase == .decoding && held.auditTranscribing)
+        }
+        let count = held.conversationHistory.count
+        held.stopCurrentReply()
+        precondition(held.phase == .listening && held.recording == nil && !held.auditTranscribing && held.timeout == nil)
+        precondition((try! state(held)["canCancel"] as? Bool) == false)
+        held.receive(.ended)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        precondition(held.conversationHistory.count == count && held.phase == .listening, "Late transcription must not restart a stopped reply")
+        held.stop("Finished")
+    }
+    print("PASS Stop cancels held listening/recording/decoding and late transcription")
+
+    let desktop = make("background-approval"), sessions = VoiceConversation.Sessions(desktop)
+    let desktopID = UUID(uuidString: try state(desktop)["chat"] as! String)!
+    let background = try sessions.select(nil)
+    let wire = Pipe(); wires.append(wire); background.process = Process(); background.writer = wire.fileHandleForWriting
+    background.input.stringValue = "Background task"; background.sendTyped()
+    let backgroundID = try state(background)["chat"] as! String
+    try sessions.select(desktopID)
+    background.event(["Approval":["id":"background-permission", "payload":["params":["reason":"Background permission"]]]])
+    let pending = try sessions.phone(request("state", ["chat":backgroundID]))
+    precondition((pending["approval"] as? [String:Any])?["id"] as? String == "background-permission")
+    precondition(pending["canCancel"] as? Bool == true && background.window.attachedSheet == nil)
+    _ = try sessions.phone(request("decline", ["chat":backgroundID, "text":"background-permission"]))
+    precondition(background.approvals.isEmpty && sessions.current === desktop)
+    background.stop("Finished"); desktop.stop("Finished")
+    print("PASS background approval publishes and resolves without switching or presenting a Mac sheet")
+
+    let approval = make("inline-approval")
+    draft(approval, "Needs permission"); approval.sendTyped()
+    let approvalTurn = try state(approval)["turn"] as! String
+    approval.event(["AgentAccepted":["message":approvalTurn]])
+    func buttons(_ view: NSView) -> [NSButton] {
+        (view as? NSButton).map { [$0] } ?? view.subviews.flatMap { buttons($0) }
+    }
+    approval.event(["Approval":["id":"first", "payload":["params":["reason":"Run the requested command", "command":"echo ready"]]]])
+    precondition(approval.window.attachedSheet == nil && !waiting(approval))
+    let allow = buttons(approval.turns).first { $0.title == "Allow once" }!
+    draft(approval, "After permission")
+    precondition(approval.send.isEnabled && approval.send.toolTip == "Queue message" && approval.responseStop.superview != nil)
+    approval.window.orderFront(nil); approval.window.contentView?.layoutSubtreeIfNeeded()
+    var captured = false
+    Task { @MainActor in
+        try! await Task.sleep(for: .milliseconds(250))
+        let windows = try! await SCShareableContent.currentProcess.windows
+        let filter = SCContentFilter(desktopIndependentWindow: windows.first { $0.windowID == UInt32(approval.window.windowNumber) }!)
+        let config = SCStreamConfiguration(); config.showsCursor = false; config.ignoreShadowsSingleWindow = true
+        config.width = Int(approval.window.frame.width); config.height = Int(approval.window.frame.height)
+        let image = try! await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        try! NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent("inline-approval.png"))
+        captured = true
+    }
+    while !captured { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    approval.window.orderOut(nil)
+    approval.send.performClick(nil)
+    precondition((try! state(approval)["queue"] as! [[String:Any]]).count == 1 && approval.approvals.first?.0 == "first")
+    allow.performClick(nil)
+    precondition(approval.approvals.isEmpty && buttons(approval.turns).allSatisfy { $0.title != "Allow once" })
+    approval.event(["Approval":["id":"second", "payload":["params":["reason":"Next permission"]]]])
+    allow.performClick(nil)
+    precondition(approval.approvals.first?.0 == "second", "A stale button must never approve another request")
+    draft(approval, "Keep this unfinished draft")
+    approval.responseStop.performClick(nil)
+    precondition(approval.input.stringValue == "Keep this unfinished draft" && approval.approvals.isEmpty && approval.phase == .idle)
+    precondition(approval.responseStop.superview == nil && buttons(approval.turns).allSatisfy { $0.title != "Allow once" })
+    approval.stop("Finished")
+    print("PASS inline approval keeps Queue/Stop usable, rejects stale decisions, and Stop preserves the draft")
+    withExtendedLifetime(wires) {}
+}
+
+@available(macOS 26, *)
 func auditPhoneTransitions(_ path: String) throws {
     let root = URL(fileURLWithPath:path), index = root.appendingPathComponent("current.json")
     let chat = VoiceConversation(cli:"/usr/bin/false", saveURL:index)
@@ -8511,36 +8722,27 @@ func auditPhoneQueue(_ path: String) throws {
     precondition(chat.conversationHistory.last?["content"] == "After completion")
     precondition((try! call("state")["queue"] as! [[String:Any]]).isEmpty)
     let follow = UUID().uuidString, rapid = UUID().uuidString
-    chat.event(["TextDelta":["text":"Partial answer before steering"]])
-    _ = try call("send", ["chat":target,"text":"Steer after the tool","message":follow])
+    chat.event(["TextDelta":["text":"Partial answer before queuing"]])
+    let active = try call("state")["turn"] as! String
+    _ = try call("send", ["chat":target,"text":"Follow up after the reply","message":follow])
     _ = try call("send", ["chat":target,"text":"And keep this correction","message":rapid])
-    for _ in 0..<3 { _ = try call("send", ["chat":target,"text":"Steer after the tool","message":follow]) }
-    precondition((try! call("state")["queue"] as! [[String:Any]]).isEmpty)
-    precondition(chat.conversationHistory.filter { $0["content"] == "Steer after the tool" }.count == 1)
-    precondition(chat.conversationHistory.contains { $0["content"] == "Partial answer before steering" })
+    for _ in 0..<3 { _ = try call("send", ["chat":target,"text":"Follow up after the reply","message":follow]) }
+    precondition((try! call("state")["queue"] as! [[String:Any]]).count == 2)
+    precondition(try! call("state")["turn"] as? String == active)
+    precondition(chat.conversationHistory.contains { $0["content"] == "Partial answer before queuing" })
     chat.input.stringValue = "Desktop follow-up"; chat.sendTyped()
-    precondition(chat.conversationHistory.last?["content"] == "Desktop follow-up")
-    precondition((try! call("state")["queue"] as! [[String:Any]]).isEmpty)
-    let followDeadline = Date(timeIntervalSinceNow: 2)
-    var requests: [[String:Any]] = []
-    var probe = pollfd(fd:resumed.fileHandleForReading.fileDescriptor,events:Int16(POLLIN),revents:0)
-    while requests.count < 5 && Date() < followDeadline {
-        RunLoop.main.run(until:Date(timeIntervalSinceNow:0.01))
-        if poll(&probe,1,0) > 0 {
-            requests += try resumed.fileHandleForReading.availableData.split(separator:10).map {
-                try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any]
-            }
-        }
+    precondition(chat.input.stringValue.isEmpty && (try! call("state")["queue"] as! [[String:Any]]).count == 3)
+    for text in ["Follow up after the reply", "And keep this correction", "Desktop follow-up"] {
+        chat.event(["TurnCompleted":["status":"Completed","output":"Finished reply"]])
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while chat.conversationHistory.last?["content"] != text && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+        precondition(chat.conversationHistory.last?["content"] == text)
+        precondition(chat.conversationHistory.filter { $0["content"] == text }.count == 1)
     }
-    precondition(requests.count == 5)
-    precondition(requests.allSatisfy { $0["mode"] as? String == "follow-up" })
-    precondition(requests[2]["message"] as? String == follow && requests[3]["message"] as? String == rapid)
-    precondition(Set(requests.compactMap { $0["message"] as? String }).count == requests.count)
-    chat.event(["InputAccepted":["message":requests.last!["message"]!]])
-    chat.event(["TextDelta":["text":"Answer after steering"]])
-    chat.event(["TurnCompleted":["status":"Completed","output":"Answer after steering"]])
+    precondition((try! call("state")["queue"] as! [[String:Any]]).isEmpty)
+    chat.event(["TurnCompleted":["status":"Completed","output":"Answer after queued turns"]])
     precondition(chat.conversationHistory.contains { $0["content"] == "Desktop follow-up" })
-    precondition(chat.conversationHistory.last?["content"] == "Answer after steering")
+    precondition(chat.conversationHistory.last?["content"] == "Answer after queued turns")
     chat.stop("Done")
     _ = try call("new", ["chat":target])
     precondition(try! call("state")["chat"] as? String != target)
@@ -8548,7 +8750,7 @@ func auditPhoneQueue(_ path: String) throws {
     precondition(chat.conversationHistory.isEmpty)
     precondition(try! call("send", ["chat":target,"text":"Wrong chat","message":UUID().uuidString])["stale"] as? Bool == true)
     precondition(chat.conversationHistory.isEmpty)
-    print("PASS default phone/desktop follow-ups, distinct rapid-send receipts, partial replies and explicit queued sends: durable receipt, busy retries, relaunch, chat changes and mismatched IDs")
+    print("PASS default phone/desktop queues, ordered rapid sends, preserved partial replies, durable receipts, busy retries, relaunch, chat changes and mismatched IDs")
 }
 
 
@@ -8695,7 +8897,7 @@ func auditNotebook(_ path: String) {
     }
     for phase: VoiceConversation.Phase in [.idle, .starting, .listening, .recording, .decoding, .thinking, .speaking] {
         chat.state(phase, phase.rawValue)
-        draft(" \n "); precondition(!chat.send.isEnabled)
+        draft(" \n "); precondition(chat.send.isEnabled == [.thinking, .speaking].contains(phase))
         draft("Follow up")
         precondition(chat.send.isEnabled == ![.starting, .decoding].contains(phase))
         precondition(!chat.endVoice.isHidden, "Every voice phase needs an explicit end control")
@@ -8720,7 +8922,7 @@ func auditNotebook(_ path: String) {
     chat.window.orderFront(nil)
     func capture(_ name: String) {
         chat.window.contentView!.layoutSubtreeIfNeeded()
-        let buttons = [chat.meter, chat.muteMic, chat.pauseReply, chat.listenNext, chat.stopReply, chat.endVoice, chat.send]
+        let buttons = [chat.meter, chat.muteMic, chat.pauseReply, chat.listenNext, chat.endVoice, chat.send]
         let visible = buttons.filter { !$0.isHidden }
         let bounds = visible.map { $0.convert($0.bounds, to: chat.window.contentView) }
         for (index, rect) in bounds.enumerated() {
