@@ -5,12 +5,12 @@ async (page, fixture) => {
     suggestion:{id:'suggestion-1',text:'Can I use regular yeast instead of a sourdough starter?'},
     messages:new Map([[chat,[{speaker:'Hey Boss',text:'Panettone uses an enriched dough and a sourdough starter.'}]]])});
   const draft=page.getByRole('textbox',{name:'Message'});
-  await page.waitForFunction(()=>document.getElementById('draft').placeholder===snapshot.suggestion.text);
+  await page.waitForFunction(()=>document.getElementById('draft').placeholder===snapshot?.suggestion?.text);
   if(await draft.inputValue()!=='')throw Error('Suggestion was inserted into the draft');
   await draft.fill('My own reply');
   await page.waitForFunction(()=>document.getElementById('draft').placeholder==='');
   await draft.fill('');
-  await page.waitForFunction(()=>document.getElementById('draft').placeholder===snapshot.suggestion.text);
+  await page.waitForFunction(()=>document.getElementById('draft').placeholder===snapshot?.suggestion?.text);
   await page.screenshot({path:process.cwd()+'/artifacts/conversation-suggestions/'+fixture.browser+'-phone.png'});
   await page.setViewportSize({width:1100,height:800});
   await page.screenshot({path:process.cwd()+'/artifacts/conversation-suggestions/'+fixture.browser+'-desktop.png'});
@@ -28,7 +28,7 @@ async (page, fixture) => {
   if(await draft.getAttribute('placeholder'))throw Error('Consumed suggestion returned');
   fixture.suggestion={id:'suggestion-2',text:'Show me the test.'};
   await page.evaluate(()=>refresh());
-  await page.waitForFunction(()=>document.getElementById('draft').placeholder===snapshot.suggestion.text);
+  await page.waitForFunction(()=>document.getElementById('draft').placeholder===snapshot?.suggestion?.text);
   fixture.suggestion=null;
   await page.evaluate(()=>refresh());
   await page.waitForFunction(()=>document.getElementById('draft').placeholder==='');
