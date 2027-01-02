@@ -502,7 +502,8 @@ final class ConversationUITests: XCTestCase {
         app.buttons["startVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
         try control(["decoding": true])
-        let processing = app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Processing")).firstMatch
+        let indicator = app.descendants(matching: .any).matching(identifier: "voiceTitle")
+        var processing = indicator.matching(NSPredicate(format: "label == %@", "Transcribing…")).firstMatch
         XCTAssertTrue(processing.waitForExistence(timeout: 10), "Speech decoding must not be reported as listening.")
         app.buttons["Mute microphone"].tap()
         XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 1))
@@ -510,10 +511,13 @@ final class ConversationUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Muted"].exists)
         shot("03-processing-while-muted")
         app.buttons["Unmute microphone"].tap()
+        try control(["decoding": "accepted"])
+        XCTAssertTrue(indicator.matching(NSPredicate(format: "label == %@", "Sent · Waiting for reply")).firstMatch.waitForExistence(timeout: 10))
+        shot("03-sent")
+        processing = indicator.matching(NSPredicate(format: "label == %@", "Processing")).firstMatch
         try control(["decoding": false, "recordingWhileThinking": true])
         XCTAssertTrue(processing.waitForExistence(timeout: 10), "Recording an interruption must retain the thinking indicator.")
         XCTAssertEqual(processing.value as? String, "Microphone active", "Thinking must not hide active microphone capture.")
-        XCTAssertFalse(app.staticTexts["Processing"].exists, "Duet communicates activity without a visible status label.")
         shot("03-duet-recording-and-thinking")
         try control(["recordingWhileThinking": false])
         try control(["decoding": false, "replyControls": true])

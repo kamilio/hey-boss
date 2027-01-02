@@ -106,6 +106,7 @@ final class ConversationStore {
     var connected = false { didSet { updateConnectionStatus() } }
     var busy = false
     var voiceStarting = false
+    var confirmedVoiceTurn: String?
     var voiceOn = false
     private(set) var captureRunning = false
     private(set) var playbackRunning = false
@@ -398,6 +399,14 @@ final class ConversationStore {
                     saved.transcripts[next.chat] = saved.messages
                     saveSoon()
                 }
+            }
+            if wasVoiceOn, voiceOn, ["thinking", "speaking"].contains(next.voice.phase),
+                requestedSession == sessionID, value["mine"] as? Bool == true,
+               let turn = next.turn, turn != snapshot?.turn, turn != confirmedVoiceTurn,
+               next.messages?.contains(where: { $0.speaker == "You" && $0.phoneID == turn }) == true,
+               !saved.outbox.contains(where: { $0.id == turn }) {
+                confirmedVoiceTurn = turn
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
             // Keep optimistic messages until their replacement transcript is on screen.
             let visibleReceipts = Set(messages.compactMap(\.phoneID) + (next.queue ?? []).map(\.id))
@@ -867,6 +876,7 @@ final class ConversationStore {
         starting?.cancel(); starting = nil; pumping?.cancel(); pumping = nil
         pendingMute = nil
         engine?.microphone.mute(true)
+        confirmedVoiceTurn = nil
         audio = nil; sessionID = nil; voiceStarting = false; voiceOn = false; reconnecting = false
         captureRunning = false; playbackRunning = false; microphoneMuted = false
         UIApplication.shared.isIdleTimerDisabled = false

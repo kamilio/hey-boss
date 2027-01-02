@@ -777,8 +777,16 @@ private struct VoiceIndicator: View {
     private var processing: Bool {
         store.voiceOn && (store.snapshot?.voice.processing ?? ["decoding", "thinking"].contains(store.snapshot?.voice.phase ?? ""))
     }
+    private var sent: Bool {
+        guard store.voiceOn, !store.reconnecting, !store.playbackRunning,
+              let turn = store.confirmedVoiceTurn, let snapshot = store.snapshot else { return false }
+        return turn == snapshot.turn && ["thinking", "speaking"].contains(snapshot.voice.phase)
+    }
     private var title: String {
         if store.playbackRunning { return "Speaking" }
+        if store.reconnecting { return "Reconnecting" }
+        if store.voiceOn, store.snapshot?.voice.phase == "decoding" { return "Transcribing…" }
+        if sent { return "Sent · Waiting for reply" }
         if processing { return "Processing" }
         if store.voiceOn, store.snapshot?.voice.phase == "speaking" { return "Preparing reply" }
         if capturing { return store.voiceOn && store.snapshot?.voice.phase == "recording" ? "Recording" : "Listening" }
@@ -788,14 +796,19 @@ private struct VoiceIndicator: View {
         if !title.isEmpty {
             HStack(spacing: 7) {
                 Group {
-                    if capturing, let microphone = store.microphone {
+                    if sent {
+                        Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(ConversationColors.active)
+                    } else if store.reconnecting {
+                        Image(systemName: "wifi.exclamationmark")
+                    } else if store.snapshot?.voice.phase == "decoding" {
+                        Image(systemName: "text.bubble")
+                    } else if capturing, let microphone = store.microphone {
                         VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
+                            .foregroundStyle(ConversationColors.active)
                     } else {
-                        HStack(spacing: 3) {
-                            ForEach(0..<11) { _ in Capsule().frame(width: 2, height: 4) }
-                        }.frame(width: 54, height: 24)
+                        Image(systemName: "mic.slash")
                     }
-                }.foregroundStyle(capturing ? ConversationColors.active : ConversationColors.muted)
+                }.frame(width: 54, height: 24)
                 if processing || store.playbackRunning || store.snapshot?.voice.phase == "speaking" {
                     Rectangle().fill(ConversationColors.line).frame(width: 1, height: 22)
                     Group {

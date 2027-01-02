@@ -248,7 +248,8 @@ async function handler(req,res) {
       if(p.revision!==revision)state.visuals=(chat.visuals||[]).filter(visual=>visual.at>=start&&visual.at<=end);
       if(p.revision!==revision)state.tools=(chat.tools||[]).filter(tool=>tool.at>=start&&tool.at<=end);
       if(replyControls&&session)Object.assign(state,{voice:{phase:'speaking',message:'Speaking',interrupt:true},canCancel:true,turn:'fixture-turn',interruptLabel:'Speak now'});
-      if(decoding&&session)state.voice={phase:'decoding',message:'Transcribing'};
+      if(decoding==='accepted'&&session)Object.assign(state,{voice:{phase:'thinking',message:'Thinking'},turn:'accepted-turn',messages:[...messages,{speaker:'You',text:'Hello',phoneID:'accepted-turn'}]});
+      else if(decoding&&session)state.voice={phase:'decoding',message:'Transcribing'};
       if(recordingWhileThinking&&session)state.voice={phase:'recording',message:'Recording',processing:true};
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);
