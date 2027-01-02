@@ -17,6 +17,9 @@ targets:
     sources:
       - Sources
       - Assets.xcassets
+      - Shared
+      - Widgets/ConversationControlIntent.swift
+      - {path: ReadAloud, excludes: [Info.plist, ShareViewController.swift]}
       - {path: ../../src/conversation_web/media.js, buildPhase: resources}
       - {path: ../../src/conversation_web/media.css, buildPhase: resources}
       - {path: ../../src/conversation_web/native-media.html, buildPhase: resources}
@@ -34,14 +37,42 @@ targets:
         OTHER_LDFLAGS: ['$(inherited)', '-lhey_conversation_native', '-framework', 'Security', '-framework', 'SystemConfiguration', '-lc++']
         'LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]': '$(SRCROOT)/rust/target/aarch64-apple-ios-sim/release'
         'LIBRARY_SEARCH_PATHS[sdk=iphoneos*]': '$(SRCROOT)/rust/target/aarch64-apple-ios/release'
+    dependencies:
+      - {target: HeyReadAloud, embed: true}
+      - {target: HeyConversationWidgets, embed: true}
     preBuildScripts:
       - name: Build shared Rust tunnel
         script: '"$SRCROOT/build-rust.sh"'
         basedOnDependencyAnalysis: false
+  HeyReadAloud:
+    type: app-extension
+    platform: iOS
+    sources: [ReadAloud]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.hey-boss.conversation.read-aloud
+        INFOPLIST_FILE: ReadAloud/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: ''
+        APPLICATION_EXTENSION_API_ONLY: YES
+        TARGETED_DEVICE_FAMILY: '1'
+  HeyConversationWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Widgets
+      - Shared
+      - Sources/SiriRequests.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.hey-boss.conversation.widgets
+        INFOPLIST_FILE: Widgets/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: ''
+        APPLICATION_EXTENSION_API_ONLY: YES
+        TARGETED_DEVICE_FAMILY: '1'
   HeyConversationTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [Tests]
+    sources: [Tests, ReadAloudTests]
     dependencies: [{target: HeyConversation}]
     settings:
       base:

@@ -1,0 +1,119 @@
+import XCTest
+import UniformTypeIdentifiers
+import SwiftUI
+@testable import HeyConversation
+
+@MainActor final class ReadAloudContentTests: XCTestCase {
+    private let paragraph = "A useful article explains an idea clearly, with enough detail to understand the evidence and apply it. This passage belongs to the story, not to the navigation around it."
+
+    func testArticleExtractionRemovesNavigationAndScripts() async throws {
+        let html = """
+        <title>A clear story</title><body><nav>Navigation pollution <a href="/">Subscribe now</a></nav>
+        <article><h1>A clear story</h1><p>\(paragraph)</p><p>Second paragraph with <strong>useful emphasis</strong> &amp; an entity.</p>
+        <aside>Related article pollution</aside><div hidden>Hidden pollution</div></article>
+        <footer>Footer pollution</footer><script>document.body.innerHTML = 'Executed malicious script';</script></body>
+        """
+        let article = try await ReadAloudContent.extract(html: html, source: "example.com")
+        XCTAssertEqual(article.title, "A clear story")
+        XCTAssertEqual(article.source, "example.com")
+        XCTAssertTrue(article.text.contains(paragraph))
+        XCTAssertTrue(article.text.contains("useful emphasis & an entity"))
+        XCTAssertFalse(article.text.contains("pollution"))
+        XCTAssertFalse(article.text.contains("malicious"))
+    }
+
+    func testParagraphDensityFallbackFindsStoryWithoutArticleTag() async throws {
+        let html = "<body><div><a>Menu</a><a>News</a></div><div><h1>Plain page</h1><p>\(paragraph)</p><p>\(paragraph)</p></div></body>"
+        let article = try await ReadAloudContent.extract(html: html)
+        XCTAssertTrue(article.text.contains(paragraph))
+        XCTAssertFalse(article.text.contains("Menu"))
+    }
+
+    func testEmptyMenuAndClientRenderedPagesAreNotSpoken() async {
+        for html in ["", "<body><nav>Home News About</nav></body>", "<title>App</title><div id='app'></div>", "<main><a>\(String(repeating: "Navigation ", count: 30))</a></main>"] {
+            do { _ = try await ReadAloudContent.extract(html: html); XCTFail("Unreadable page accepted") }
+            catch { XCTAssertTrue(error is ReadAloudError, "\(error)") }
+        }
+    }
+
+    func testSharedTextAndSafariSelectionDoNotFetchTheWebsite() async throws {
+        let text = try await ReadAloudContent.resolve("  Read just these words. \n")
+        XCTAssertEqual(text.text, "Read just these words.")
+        let colonText = try await ReadAloudContent.resolve("Note:remember")
+        XCTAssertEqual(colonText.text, "Note:remember")
+        let item = NSExtensionItem()
+        item.attachments = [NSItemProvider(item: [NSExtensionJavaScriptPreprocessingResultsKey: ["title": "Selected text", "text": "Only the selected sentence.", "source": "example.com"]] as NSDictionary, typeIdentifier: UTType.propertyList.identifier), NSItemProvider(item: URL(string: "https://invalid.invalid/")! as NSURL, typeIdentifier: UTType.url.identifier)]
+        let selected = try await ReadAloudContent.resolve(items: [item])
+        XCTAssertEqual(selected.text, "Only the selected sentence.")
+        XCTAssertEqual(selected.title, "Selected text")
+    }
+
+    func testTextAttachmentAndUnsupportedInput() async throws {
+        let item = NSExtensionItem()
+        item.attachments = [NSItemProvider(item: "Shared provider text" as NSString, typeIdentifier: UTType.plainText.identifier)]
+        let result = try await ReadAloudContent.resolve(items: [item])
+        XCTAssertEqual(result.text, "Shared provider text")
+        for input in ["  ", "file:///etc/passwd", "javascript:alert(1)", String(repeating: "a", count: 100_001)] {
+            do { _ = try await ReadAloudContent.resolve(input); XCTFail("Invalid input accepted") }
+            catch { XCTAssertTrue(error is ReadAloudError, "\(error)") }
+        }
+    }
+
+    func testCancelledExtractionDoesNotProduceDocument() async {
+        let task = Task { try await ReadAloudContent.extract(html: "<article><p>\(paragraph)</p></article>") }
+        task.cancel()
+        do { _ = try await task.value; XCTFail("Cancelled read returned text") }
+        catch { XCTAssertTrue(error is CancellationError) }
+    }
+
+    func testDownloadsRejectHTTPFailuresNonTextAndOversizedPages() async throws {
+        URLProtocol.registerClass(ReadAloudURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ReadAloudURLProtocol.self) }
+        for path in ["denied", "image", "large", "empty"] {
+            do { _ = try await ReadAloudContent.resolve("https://read-aloud.invalid/\(path)"); XCTFail("Invalid page accepted") }
+            catch { XCTAssertTrue(error is ReadAloudError, "\(error)") }
+        }
+        let article = try await ReadAloudContent.resolve("https://read-aloud.invalid/article")
+        XCTAssertTrue(article.text.contains("Readable downloaded article"))
+        XCTAssertFalse(article.text.contains("Navigation pollution"))
+    }
+
+    func testReaderPausedAndErrorAppearance() async throws {
+        let player = ReadAloudPlayer()
+        let document = try ReadAloudContent.document(String(repeating: paragraph + "\n\n", count: 8), title: "A clear story", source: "example.com")
+        let reading = Task { try await player.read(document) }
+        for _ in 0..<100 where player.state != .speaking { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(300))
+        player.togglePause()
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        let host = UIHostingController(rootView: ReadAloudView(player: player, close: {}))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; reading.cancel(); player.stop() }
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+        let attachment = XCTAttachment(image: image); attachment.name = "Read Aloud paused"; attachment.lifetime = .keepAlways; add(attachment)
+        player.fail(ReadAloudError.unreadable)
+        host.overrideUserInterfaceStyle = .dark
+        try await Task.sleep(for: .milliseconds(300))
+        let errorImage = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+        let errorAttachment = XCTAttachment(image: errorImage); errorAttachment.name = "Read Aloud error dark"; errorAttachment.lifetime = .keepAlways; add(errorAttachment)
+        XCTAssertEqual(player.state, .failed)
+    }
+}
+
+private final class ReadAloudURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "read-aloud.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let path = request.url!.lastPathComponent
+        let html = "<nav>Navigation pollution</nav><article><h1>Readable downloaded article</h1><p>A real article has enough useful prose to read aloud. This paragraph explains the test fixture and provides more than eighty characters of readable content.</p></article>"
+        let headers = ["Content-Type": path == "image" ? "image/png" : "text/html; charset=utf-8", "Content-Length": path == "large" ? "3000000" : String(path == "empty" ? 0 : html.utf8.count)]
+        let response = HTTPURLResponse(url: request.url!, statusCode: path == "denied" ? 403 : 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if path != "empty" { client?.urlProtocol(self, didLoad: Data(html.utf8)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() { }
+}
