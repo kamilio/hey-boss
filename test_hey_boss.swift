@@ -7573,7 +7573,7 @@ func auditConversation(_ root: String) {
     wait("first streamed word") { ui.phase == .speaking && highlighted() != nil }
     precondition(ui.caption.isVisible && !ui.caption.isKeyWindow && ui.caption.line.stringValue.contains(highlighted()!))
     precondition(!ui.listenNext.isHidden && ui.listenNext.accessibilityLabel() == "Speak now")
-    precondition(ui.send.isEnabled && ui.send.toolTip == "Stop reply", "An empty draft offers Stop during playback")
+    precondition(ui.send.isEnabled && ui.send.toolTip == "Queue message", "Captured context remains a queued payload during playback")
     ui.input.stringValue = "Follow-up draft"
     ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.input))
     precondition(ui.send.isEnabled && ui.send.toolTip == "Queue message", "Typed input queues during a reply")
