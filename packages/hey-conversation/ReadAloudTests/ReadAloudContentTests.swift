@@ -108,7 +108,7 @@ import Network
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
         let attachment = XCTAttachment(image: image); attachment.name = "Read Aloud paused"; attachment.lifetime = .keepAlways; add(attachment)
         player.fail(ReadAloudError.unreadable)
-        host.overrideUserInterfaceStyle = .dark
+        window.overrideUserInterfaceStyle = .dark
         try await Task.sleep(for: .milliseconds(300))
         let errorImage = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
         let errorAttachment = XCTAttachment(image: errorImage); errorAttachment.name = "Read Aloud error dark"; errorAttachment.lifetime = .keepAlways; add(errorAttachment)

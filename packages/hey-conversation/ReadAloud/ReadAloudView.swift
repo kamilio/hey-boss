@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ReadAloudView: View {
     @Bindable var player: ReadAloudPlayer
+    @Environment(\.colorScheme) private var colorScheme
     let close: () -> Void
     @State private var replay: Task<Void, Never>?
     private var active: Bool { player.state == .speaking || player.state == .paused }
@@ -52,6 +53,7 @@ struct ReadAloudView: View {
                                 Button { player.togglePause() } label: {
                                     Label(player.state == .paused ? "Resume" : "Pause", systemImage: player.state == .paused ? "play.fill" : "pause.fill")
                                         .frame(maxWidth: .infinity, minHeight: 40)
+                                        .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
                                 }.buttonStyle(.borderedProminent).accessibilityIdentifier("readerPause")
                                 Button { replay?.cancel(); player.stop() } label: {
                                     Label("Stop", systemImage: "stop.fill").frame(minHeight: 40)
@@ -63,6 +65,7 @@ struct ReadAloudView: View {
                                     replay = Task { try? await player.read(document) }
                                 } label: {
                                     Label("Read again", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 40)
+                                        .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
                                 }.buttonStyle(.borderedProminent).accessibilityIdentifier("readerReplay")
                             }
                         }.controlSize(.large)
