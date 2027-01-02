@@ -71,10 +71,10 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(store.snapshot?.turn, first.id)
         XCTAssertEqual(store.responseStatus, "Thinking…")
         _ = try await fixture(["streamReply": true, "toolActivity": true])
-        await store.refresh()
+        try await waitForConversation(store) { store.snapshot?.tools?.contains { $0.state == "Running" } == true }
         XCTAssertEqual(store.responseStatus, "Working…")
         _ = try await fixture(["completeTools": true])
-        await store.refresh()
+        try await waitForConversation(store) { store.snapshot?.tools?.first { $0.label == "Run checks" }?.state == "Completed" }
         XCTAssertEqual(store.responseStatus, "Thinking…", "A preamble and completed tool do not finish the turn.")
         store.draft = "Do this next."
         await store.send()
@@ -94,7 +94,7 @@ final class PersistenceTests: XCTestCase {
         await store.send()
         try await waitForConversation(store) { store.saved.outbox.isEmpty && store.replyActive }
         _ = try await fixture(["finishReply": true])
-        await store.refresh()
+        try await waitForConversation(store) { !store.replyActive }
         XCTAssertNil(store.responseStatus, "An empty completed turn must clear pending Thinking.")
         _ = try await fixture(["holdReply": true])
         store.draft = "Stop this from another device."
