@@ -606,7 +606,7 @@ function renderState(s,cached=false) {
         visibleImages.observe(card);
       }
     };
-    inserts(s.start);
+    if(tools.size || visuals.size)inserts(s.start);
     for (const [i,msg] of s.messages.entries()) {
       const row = rowFor(s.start+i,'article');
       const fileKey=msg.files?.length?JSON.stringify(msg.files):'[]';
@@ -634,7 +634,7 @@ function renderState(s,cached=false) {
           row.append(files);
         }
       }
-      inserts(s.start+i+1);
+      if(tools.size || visuals.size)inserts(s.start+i+1);
     }
     if(previous?.chat!==s.chat)list.replaceChildren(...nodes);
     else reconcileRows(list,nodes);
@@ -1162,8 +1162,9 @@ function selectPresentationMedia(card) {
   if(image)displayPresentationImage(image);else void card.loadImage?.();
 }
 function layoutSpokenCaption() {
+  if($('presentation').hidden)return;
   const mark=$('spokenText').querySelector('mark');
-  if(!mark || $('presentation').hidden)return;
+  if(!mark)return;
   const line=$('spokenLine');
   const delta=mark.getBoundingClientRect().top-line.getBoundingClientRect().top;
   if(delta)line.scrollTop+=delta;
@@ -1203,8 +1204,16 @@ function updatePresentation(s) {
   text($('presentationStatus'),!content && s.voice.phase==='idle'?'Start a conversation':'');
   const passage=s.passage || '', end=Math.min(passage.length,s.spoken || 0);
   // Older Macs provide only the end of the current word.
-  const word=s.word || {location:end-(passage.slice(0,end).match(/\S+\s*$/u)?.[0].length || 0),length:0};
-  const start=word.location, stop=s.word?start+word.length:end;
+  let start=s.word?.location ?? end;
+  if(!s.word){
+    let i=end;
+    while(i>0 && /\s/u.test(passage[i-1]))i--;
+    if(i>0){
+      while(i>0 && !/\s/u.test(passage[i-1]))i--;
+      start=i;
+    }
+  }
+  const stop=s.word?start+s.word.length:end;
   $('spokenCaption').toggleAttribute('data-reading',!!passage && stop>start && !s.paused && s.voice.phase==='speaking');
   if(presentationWord.passage===passage && presentationWord.start===start && presentationWord.stop===stop)return;
   const offset=passage===presentationWord.passage?presentationWord.offset:passage?reply.textContent.indexOf(passage):-1;

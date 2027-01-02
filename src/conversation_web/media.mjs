@@ -107,9 +107,10 @@ window.HeyBossMedia = {
       }
       if(circuit){layoutCues();return;}
       if(!image.naturalWidth || image.hidden)return;
-      get('presentationFit').hidden=false;
-      get('presentationFit').textContent=fit?'Read':'Show all';
-      get('presentationFit').ariaLabel=fit?'Read diagram':'Show whole diagram';
+      const button=get('presentationFit'),label=fit?'Read':'Show all',action=fit?'Read diagram':'Show whole diagram';
+      if(button.hidden)button.hidden=false;
+      if(button.textContent!==label)button.textContent=label;
+      if(button.ariaLabel!==action)button.ariaLabel=action;
       if(!stage.clientHeight)return;
       const size=visual?.kind==='Mermaid'?1.4:1, width=(dimensions?.width || image.naturalWidth)*size, height=(dimensions?.height || image.naturalHeight)*size;
       const scale=Math.max(0,Math.min(1,(stage.clientWidth-24)/width,(stage.clientHeight-24)/height));
