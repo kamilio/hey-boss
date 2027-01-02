@@ -407,6 +407,13 @@ final class Transport {
             startLocalProbe()
             // Once remote, a LAN probe must never stall the audio stream.
             if !local { break }
+            if tunnel == nil {
+                // Let fast LAN win without churning WireGuard handshakes, which
+                // the router rate-limits to one initiation every 20 ms.
+                try await Task.sleep(for: .milliseconds(20))
+                guard !closed else { throw CancellationError() }
+                if checked != .distantPast { continue }
+            }
             // Establish both routes before sending this POST exactly once.
             do {
                 if tunnel == nil { tunnel = try NativeTunnel(connection: connection, diagnostics: diagnostics) }

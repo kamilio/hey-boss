@@ -16,6 +16,7 @@ final class NativeTunnel {
     private(set) var failure: Error?
     private var buffer = [UInt8](repeating: 0, count: 65536)
     private var idleStreams = [UInt32]()
+    private var readers = [UInt32: Task<Void, Never>]()
 
     init(connection: Connection, diagnostics: ConnectionDiagnostics? = nil) throws {
         self.connection = connection
@@ -92,6 +93,7 @@ final class NativeTunnel {
                     if data.isEmpty { continue }
                     try data.withUnsafeBytes { raw in try self.check(hc_receive(core, raw.bindMemory(to: UInt8.self).baseAddress!, data.count)) }
                     try self.check(hc_poll(core))
+                    for reader in self.readers.values { reader.cancel() }
                     self.wake()
                 } catch { self.recordFailure(error, stage: udp == nil ? .websocket_receive : .request_failed); return }
             }
@@ -139,6 +141,7 @@ final class NativeTunnel {
         ticking = nil; sleeping = nil; receiving = nil
         udp?.cancel(); socket?.cancel(with: .goingAway, reason: nil); session?.invalidateAndCancel()
         idleStreams.removeAll()
+        for reader in readers.values { reader.cancel() }
         if let core { hc_destroy(core); self.core = nil }
     }
     func recordFailure(_ error: Error, stage: ConnectionDiagnostics.Stage, status: Int? = nil) {
@@ -235,7 +238,10 @@ final class NativeTunnel {
             }
             let finished = hc_finished(core, id); try check(finished)
             if finished == 1 { throw ConversationError("The tunnel reply was interrupted.", retryable: true) }
-            try await Task.sleep(for: .milliseconds(10))
+            let reader = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(10)) }
+            readers[id] = reader
+            await reader.value
+            readers[id] = nil
         }
     }
 }

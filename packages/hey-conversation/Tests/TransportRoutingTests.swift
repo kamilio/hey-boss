@@ -341,7 +341,29 @@ final class TransportRoutingTests: XCTestCase {
         let state = try XCTUnwrap(JSONSerialization.jsonObject(with: reply.1) as? [String: Any])
         let messages = try XCTUnwrap(state["messages"] as? [[String: Any]])
         XCTAssertEqual(messages.first?["text"] as? String, text)
-        XCTAssertLessThan(elapsed, 0.6, "A 1 MiB reply must not spend 640 ms sleeping between 16 KiB reads.")
+        XCTAssertLessThan(elapsed, 0.6, "Available tunnel bytes must wake the reader without a polling delay.")
+    }
+
+    @MainActor func testTunnelTypicalReplyArrivesUnder100Milliseconds() async throws {
+        _ = try await fixture(["reset": true])
+        let connection = try Connection.profile(await fixtureProfile())
+        let transport = Transport(connection)
+        defer { transport.close() }
+        let text = String(repeating: "x", count: 90 * 1024)
+        _ = try await transport.api(["action": "send", "chat": "11111111-1111-4111-8111-111111111111",
+                                     "message": UUID().uuidString, "text": text])
+        let tunnel = try NativeTunnel(connection: connection)
+        defer { tunnel.close() }
+        _ = try await tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "list"]))
+        let started = Date()
+        let reply = try await tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "format": "markdown"]))
+        let elapsed = Date().timeIntervalSince(started)
+        print(String(format: "Warm tunnel 90 KiB state reply: %.3fs", elapsed))
+        XCTAssertEqual(reply.0, 200)
+        let state = try XCTUnwrap(JSONSerialization.jsonObject(with: reply.1) as? [String: Any])
+        let messages = try XCTUnwrap(state["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.first?["text"] as? String, text)
+        XCTAssertLessThan(elapsed, 0.1, "Available tunnel bytes must wake the reader without a polling delay.")
     }
 }
 
