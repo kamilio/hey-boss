@@ -179,8 +179,20 @@ export async function request(path, options) {
   await settings();
   options.signal?.throwIfAborted();
   if(tunnelOnly && (!profile || path!=='/api'))return new Response(null,{status:403});
+  const nearby=tunnelOnly ? profile.local_url && reachable() : !profile || reachable();
+  // Discover the LAN and establish the tunnel together; only the chosen route sends.
+  const connecting=profile && local!==true ? connection(options.signal) : null;
+  const useLocal=connecting ? await Promise.race([
+    Promise.resolve(nearby).then(available=>available || connecting.then(()=>false)),
+    connecting.then(()=>local===true,async error=>{
+      options.signal?.throwIfAborted();
+      if(await nearby)return true;
+      throw error;
+    }),
+  ]) : await nearby;
+  options.signal?.throwIfAborted();
   // Without a saved profile, ordinary local login remains available.
-  if(tunnelOnly ? profile.local_url && await reachable() : !profile || await reachable()) {
+  if(useLocal) {
     try {
       const response=await fetch(tunnelOnly?new URL('/api',profile.local_url):path,{...options,headers:headers(options),
         ...(tunnelOnly?{credentials:'omit',redirect:'error',cache:'no-store'}:{})});
@@ -201,7 +213,7 @@ export async function request(path, options) {
       throw error;
     }
   }
-  const active=await connection(options.signal);
+  const active=await (connecting || connection(options.signal));
   options.signal?.throwIfAborted();
   // A canceled connection has not sent this request; use the recovered LAN.
   if(!active || ((!tunnelOnly || profile.local_url) && local===true && active!==tunnel))return request(path,options);
