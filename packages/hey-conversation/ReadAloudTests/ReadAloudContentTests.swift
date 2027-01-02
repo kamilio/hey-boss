@@ -85,11 +85,14 @@ import SwiftUI
         for _ in 0..<100 where player.state != .speaking { try await Task.sleep(for: .milliseconds(20)) }
         try await Task.sleep(for: .milliseconds(300))
         player.togglePause()
-        let window = UIWindow(frame: UIScreen.main.bounds)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.screen.bounds
         let host = UIHostingController(rootView: ReadAloudView(player: player, close: {}))
         window.rootViewController = host
         window.makeKeyAndVisible()
-        defer { window.isHidden = true; reading.cancel(); player.stop() }
+        defer { window.isHidden = true; previousWindow?.makeKeyAndVisible(); reading.cancel(); player.stop() }
         host.view.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(300))
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
