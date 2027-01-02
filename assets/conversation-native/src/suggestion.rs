@@ -34,6 +34,7 @@ pub async fn sample(
         &messages,
         &[],
         false,
+        None,
     )
     .await?;
     Ok(text(&message))
