@@ -6615,12 +6615,15 @@ func auditParallelChats(_ path: String) throws {
     let failedList = (try JSONSerialization.jsonObject(with:client.readToEnd()!) as! [String:Any])["chats"] as! [[String:Any]]
     precondition(!failedList.contains { $0["id"] as? String == failedID }, "Failed creation must roll back its in-memory index")
     let notebook = failedIndex.deletingLastPathComponent().appendingPathComponent(failedID + ".jsonl")
-    let recorded = try Data(contentsOf:notebook)
+    precondition(!FileManager.default.fileExists(atPath:notebook.path), "Failed index creation must not leave a notebook or durable receipt")
     try FileManager.default.removeItem(at:failedIndex)
-    _ = try retrying.phone(request("new", ["message":failedID]))
+    precondition(try! retrying.phone(request("new", ["message":failedID]))["chat"] as? String == failedID)
+    let recorded = try Data(contentsOf:notebook)
+    precondition(!recorded.isEmpty, "Retry must persist the new notebook after its index succeeds")
+    precondition(try! retrying.phone(request("new", ["message":failedID]))["chat"] as? String == failedID)
     let persisted = try JSONSerialization.jsonObject(with:Data(contentsOf:failedIndex)) as! [String:Any]
     precondition((persisted["chats"] as! [[String:Any]]).filter { $0["id"] as? String == failedID }.count == 1)
-    precondition(try! Data(contentsOf:notebook).starts(with:recorded), "Retry must retain the notebook saved before the index failed")
+    precondition(try! Data(contentsOf:notebook) == recorded, "Repeated creation retry must retain exactly one notebook")
     print("PASS independent phone chats, simultaneous replies/voice, isolated approvals and desktop selection")
 }
 
