@@ -529,7 +529,7 @@ func audit() {
         app.finishLaunching(); auditChatManagement(root); return
     }
     if #available(macOS 26, *), let folder = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SELECTION_CHAT"] {
-        let url = URL(fileURLWithPath: folder).appendingPathComponent("current.json")
+        let url = URL(fileURLWithPath: folder).appendingPathComponent("selection/current.json")
         let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: url)
         precondition(chat.voiceStatus["selection_chat"] == nil && !chat.window.isVisible)
         precondition(chat.addSelection(chat: nil, time: 1.4, source: "PR", text: "    old()") == 1)
@@ -556,7 +556,7 @@ func audit() {
         reopened.process = nil
         let history = VoiceConversation(cli: chat.cli, saveURL: url)
         precondition(history.rows.last?.stringValue == expected && history.conversationHistory.last?["content"] == expected)
-        let speechURL = URL(fileURLWithPath: folder).appendingPathComponent("spoken/current.json")
+        let speechURL = url.deletingLastPathComponent().appendingPathComponent("spoken/current.json")
         let spoken = VoiceConversation(cli: chat.cli, saveURL: speechURL)
         spoken.connect(ReviewAudio())
         let spokenID = UUID(uuidString: spoken.voiceStatus["selection_chat"] as! String)!
