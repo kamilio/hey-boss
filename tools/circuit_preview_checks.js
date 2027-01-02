@@ -130,6 +130,13 @@ const server=http.createServer((req,res)=>{
       await page.mouse.down();await page.mouse.move(stageBox.x+80,stageBox.y+80);await page.mouse.up();
       assert(await pan.locator('.stage').evaluate(stage=>stage.scrollLeft>=99&&stage.scrollTop>=99),'Mouse drag pans both axes');
       await pan.locator('.stage').evaluate(stage=>stage.scrollTo(0,0));
+      await pan.evaluate(host=>host.style.transform='scale(.5)');
+      const scaled=await pan.locator('.stage').boundingBox();
+      await page.mouse.move(scaled.x+90,scaled.y+90);
+      await page.mouse.down();await page.mouse.move(scaled.x+40,scaled.y+40);await page.mouse.up();
+      assert(await pan.locator('.stage').evaluate(stage=>Math.abs(stage.scrollLeft-100)<2&&Math.abs(stage.scrollTop-100)<2),'Scaled slide drag tracks the pointer');
+      await pan.evaluate(host=>host.style.transform='');
+      await pan.locator('.stage').evaluate(stage=>stage.scrollTo(0,0));
       const panResult=await page.evaluate(()=>{
         const shadow=document.querySelector('#pan-circuit').shadowRoot,stage=shadow.querySelector('.stage');
         const component=panPreview.targets().at(-1).component;

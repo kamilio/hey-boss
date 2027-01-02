@@ -136,11 +136,12 @@ function mount(root,source,options){
   shadow.querySelector('[data-out]').onclick=()=>stepZoom(.8);
   stage.onpointerdown=event=>{
     if(!zoom||event.pointerType!=='mouse'||event.button!==0)return;
-    const x=stage.scrollLeft+event.clientX,y=stage.scrollTop+event.clientY;
+    const scale=stage.getBoundingClientRect().width/stage.offsetWidth;
+    const x=stage.scrollLeft+event.clientX/scale,y=stage.scrollTop+event.clientY/scale;
     stage.setPointerCapture(event.pointerId);
     stage.onpointermove=event=>{
-      stage.scrollLeft=x-event.clientX;
-      stage.scrollTop=y-event.clientY;
+      stage.scrollLeft=x-event.clientX/scale;
+      stage.scrollTop=y-event.clientY/scale;
     };
   };
   stage.onlostpointercapture=()=>{stage.onpointermove=null;};
