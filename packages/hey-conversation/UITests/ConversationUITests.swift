@@ -10,7 +10,7 @@ final class ConversationUITests: XCTestCase {
         let primary = app.buttons["primaryComposerAction"]
         XCTAssertTrue(primary.exists)
         XCTAssertFalse(primary.isEnabled)
-        try control(["holdReply": true, "holdSend": true])
+        try control(["holdReply": true, "deferIdleState": true])
         messageField.tap(); messageField.typeText("Check this connection.")
         let sendFrame = primary.frame
         primary.tap()
@@ -18,7 +18,7 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["responseStatus"].waitForExistence(timeout: 5))
         XCTAssertFalse(primary.isEnabled, "A send with no confirmed turn cannot cancel an unknown reply.")
         shot("states-01-sending")
-        try control(["releaseActions": true])
+        try control(["releaseIdleState": true])
         let stopped = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in primary.label == "Stop reply" }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [stopped], timeout: 10), .completed)
         XCTAssertEqual(primary.frame.minX, sendFrame.minX, accuracy: 1)
