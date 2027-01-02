@@ -358,7 +358,7 @@ async function handler(req,res) {
     case 'cancel':
       if(cancelFailures>0){cancelFailures--;return json({},503);}
       if(staleCancel)return reply({chat:chat.id,stale:true});
-      if(chat.activeTurn===p.message){chat.activeTurn=null;approval=null;queuePaused=true;revision++;if(loseCancelReply){loseCancelReply=false;res.destroy();return;}return reply({chat:chat.id});}
+      if(chat.activeTurn===p.message){chat.activeTurn=null;chat.turn=null;approval=null;queuePaused=true;revision++;if(loseCancelReply){loseCancelReply=false;res.destroy();return;}return reply({chat:chat.id});}
       if(!replyControls||p.message!=='fixture-turn')return reply({chat:chat.id,stale:true});
       replyControls=false;paused=false;queuePaused=true;revision++;return reply({chat:chat.id});
     case 'finish':
