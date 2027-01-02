@@ -7,6 +7,26 @@ func audit() {
     app.setActivationPolicy(.regular); app.finishLaunching()
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
     try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let desktop = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent("phone/current.json"))
+    let sessions = VoiceConversation.Sessions(desktop)
+    func phone(_ action: String, _ fields: [String:Any] = [:]) -> [String:Any] {
+        let data = try! JSONSerialization.data(withJSONObject: fields.merging(["action":action]) { _, next in next })
+        return try! sessions.phone(JSONDecoder().decode(PhoneRequest.self, from: data))
+    }
+    let phoneID = phone("new")["chat"] as! String, turnID = UUID().uuidString
+    _ = phone("send", ["chat":phoneID,"message":turnID,"text":"Why do retries duplicate messages?"])
+    let background = sessions.active.first!
+    let phoneWire = Pipe(); background.process = Process(); background.writer = phoneWire.fileHandleForWriting
+    background.event(["AgentAccepted":["message":turnID]])
+    background.event(["TurnCompleted":["status":"Completed","output":"Retries allocate a new ID."]])
+    precondition(background.process != nil, "Phone chat retired its agent before the prediction finished")
+    let request = try! JSONSerialization.jsonObject(with: phoneWire.fileHandleForReading.availableData) as! [String:Any]
+    precondition(request["suggest"] as? String == turnID)
+    background.event(["Suggestion":["message":turnID,"text":"Fix it and test reconnecting."]])
+    precondition(background.process == nil, "Idle phone agent should close after prediction")
+    precondition((phone("state", ["chat":phoneID])["suggestion"] as? [String:String])?["text"] == "Fix it and test reconnecting.", "Phone polling must retain the prediction")
+    precondition(sessions.current === desktop, "Phone predictions must not switch the Mac chat")
+    background.stop("Audit finished")
     let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent("current.json"))
     let wire = Pipe(); chat.process = Process(); chat.writer = wire.fileHandleForWriting
     func call(_ action: String, _ fields: [String:Any] = [:]) -> [String:Any] {
