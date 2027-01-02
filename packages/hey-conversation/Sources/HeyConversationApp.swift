@@ -37,6 +37,7 @@ struct HeyConversationApp: App {
         scenePhase == .active && store.connected && !store.busy && !store.voiceStarting && !store.replyStarting
             && !store.handlingSiri && store.saved.chat != nil && store.snapshot?.chat == store.saved.chat
             && !SiriRequests.shared.pending.isEmpty
+            && ReadAloudRequests.shared.request == nil
     }
     var body: some Scene {
         WindowGroup {
@@ -72,6 +73,13 @@ struct HeyConversationApp: App {
 
 struct ConversationView: View {
     @Bindable var store: ConversationStore
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+    private enum AccessibilityTarget: Hashable { case chats, settings, presentation, voice, updateConnection }
+    @AccessibilityFocusState(for: .voiceOver) private var accessibilityFocus: AccessibilityTarget?
+    @State private var deferredAccessibilityFocus: AccessibilityTarget?
+    @State private var announcements = ConversationAnnouncements()
+    @State private var microphoneDenied = AVAudioApplication.shared.recordPermission == .denied
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -102,9 +110,61 @@ struct ConversationView: View {
     private var voiceActive: Bool { store.voiceOn || store.voiceStarting }
     private var presenting: Bool { store.snapshot?.approval == nil && presentingMedia }
     private var currentNotice: String { store.notice.isEmpty ? store.connectionNotice : store.notice }
+    private var accessibilitySpeaking: Bool { store.audioPlaying || store.replyStarting || ReadAloudRequests.shared.request != nil }
+    private var conversationLink: ConversationLink? {
+        guard let connection = store.transport?.connection, let chat = store.saved.chat,
+              store.snapshot?.chat == chat else { return nil }
+        return ConversationLink(connection: connection, chat: chat)
+    }
+    private var handoffActive: Bool {
+        scenePhase == .active && conversationLink != nil && !store.busy && !voiceActive && !store.replyOn
+            && !store.replyStarting && !store.handlingSiri && SiriRequests.shared.pending.isEmpty
+            && ReadAloudRequests.shared.request == nil
+    }
+    private var readingRequest: UUID? { scenePhase == .active ? ReadAloudRequests.shared.request?.id : nil }
+
+    private func announce(_ message: String? = nil) {
+        guard UIAccessibility.isVoiceOverRunning else {
+            announcements.reset(); deferredAccessibilityFocus = nil; return
+        }
+        if let announcement = announcements.update(message, speaking: accessibilitySpeaking) {
+            UIAccessibility.post(notification: .announcement, argument: announcement)
+        }
+    }
+    private func restoreAccessibilityFocus(_ target: AccessibilityTarget) {
+        guard UIAccessibility.isVoiceOverRunning, previewURL == nil, ReadAloudRequests.shared.request == nil else { return }
+        if target == .updateConnection {
+            guard store.showSettings, !updatingConnection else { return }
+        } else {
+            guard !store.showSettings, !store.showChats, !updatingConnection else { return }
+        }
+        if accessibilitySpeaking { deferredAccessibilityFocus = target }
+        else { accessibilityFocus = target }
+    }
+    private func openConversationURL(_ url: URL) {
+        guard !store.handlingSiri, SiriRequests.shared.pending.isEmpty, ReadAloudRequests.shared.request == nil else { return }
+        if let link = ConversationLink(url: url) {
+            Task { await store.open(link) }
+        } else if let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  parts.scheme == "heyconversation", ["open", "call", "voice"].contains(parts.host ?? ""),
+                  parts.path.isEmpty, parts.query == nil, parts.fragment == nil,
+                  parts.user == nil, parts.password == nil, parts.port == nil {
+            store.showChats = false; store.showSettings = false; composerFocused = false
+            presentingMedia = false
+        } else if url.scheme == "heyconversation", url.host == "pair", !store.busy {
+            profile = ""
+            pairing = Task {
+                await store.stopVoice()
+                await store.connect(url.absoluteString)
+                if store.transport != nil { updatingConnection = false }
+                pairing = nil
+            }
+        }
+    }
 
     var body: some View {
         let showChats = store.showChats
+        let reader = ReadAloudRequests.shared.request
         ZStack(alignment: .leading) {
             ConversationColors.background.ignoresSafeArea()
                 .overlay { RadialGradient(colors: [ConversationColors.blueGlow, .clear], center: UnitPoint(x: 1, y: -0.18), startRadius: 0, endRadius: 650).ignoresSafeArea() }
@@ -153,7 +213,23 @@ struct ConversationView: View {
         }
         .foregroundStyle(ConversationColors.text)
         .font(.system(size: messageSize))
-        .sheet(isPresented: $store.showSettings) { settings }
+        .sheet(isPresented: $store.showSettings, onDismiss: { restoreAccessibilityFocus(.settings) }) { settings }
+        .sheet(item: Binding(get: { reader }, set: { value in
+            if value == nil, let reader { ReadAloudRequests.shared.cancel(id: reader.id) }
+        })) { request in
+            ReadAloudView(player: request.player, close: { ReadAloudRequests.shared.cancel(id: request.id) })
+        }
+        .onChange(of: readingRequest, initial: true) { _, id in
+            guard let id else { return }
+            store.showSettings = false; store.showChats = false; composerFocused = false
+            ReadAloudRequests.shared.start(id: id, audioBusy: voiceActive || store.replyOn || store.replyStarting)
+        }
+        .onOpenURL { openConversationURL($0) }
+        .onContinueUserActivity(ConversationLink.activityType) { activity in
+            guard let link = ConversationLink(activity: activity) else { return }
+            Task { await store.open(link) }
+        }
+        .userActivity(ConversationLink.activityType, isActive: handoffActive) { activity in conversationLink?.update(activity: activity) }
         .onChange(of: wide) { _, wide in if wide { store.showChats = false } }
         .onChange(of: store.snapshot?.visuals?.last?.id) { _, _ in selectedVisual = nil }
         .onChange(of: store.snapshot?.slideState) { previous, next in
@@ -167,23 +243,42 @@ struct ConversationView: View {
             if let oldURL { try? FileManager.default.removeItem(at: oldURL.deletingLastPathComponent()) }
         }
         .onChange(of: store.saved.chat) { _, _ in
+            announcements.reset(); deferredAccessibilityFocus = nil; announce("Conversation opened")
             presentingMedia = false; selectedVisual = nil
             download?.cancel(); previewURL = nil
+        }
+        .onChange(of: store.voiceOn) { _, active in
+            announce(active ? "Voice started" : "Voice ended")
+            if !active { restoreAccessibilityFocus(.voice) }
+        }
+        .onChange(of: store.showChats) { _, shown in
+            if shown { deferredAccessibilityFocus = nil }
+            else if !wide { restoreAccessibilityFocus(.chats) }
+        }
+        .onChange(of: store.showSettings) { _, shown in if shown { deferredAccessibilityFocus = nil } }
+        .onChange(of: updatingConnection) { _, shown in if shown { deferredAccessibilityFocus = nil } }
+        .onChange(of: accessibilitySpeaking) { _, speaking in
+            guard !speaking else { return }
+            if let target = deferredAccessibilityFocus { deferredAccessibilityFocus = nil; restoreAccessibilityFocus(target) }
+            announce()
+        }
+        .onChange(of: currentNotice) { _, text in
+            microphoneDenied = AVAudioApplication.shared.recordPermission == .denied
+            if !text.isEmpty { announce(text) }
+        }
+        .onChange(of: store.connectionInterrupted) { _, interrupted in
+            announce(interrupted ? "Reconnecting. Messages are saved on this iPhone." : "Connected")
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { microphoneDenied = AVAudioApplication.shared.recordPermission == .denied }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in
+            announcements.reset(); deferredAccessibilityFocus = nil
         }
         .onChange(of: store.transport.map { ObjectIdentifier($0) }) { _, _ in
             download?.cancel(); previewURL = nil
         }
-        .onDisappear { download?.cancel(); previewURL = nil }
-        .onOpenURL { url in
-            guard !store.busy else { return }
-            profile = ""
-            pairing = Task {
-                await store.stopVoice()
-                await store.connect(url.absoluteString)
-                if store.transport != nil { updatingConnection = false }
-                pairing = nil
-            }
-        }
+        .onDisappear { download?.cancel(); previewURL = nil; announcements.reset(); deferredAccessibilityFocus = nil }
         .task(id: [wide || store.showChats, store.connected]) {
             if (wide || store.showChats) && store.transport != nil { await store.history() }
         }
@@ -267,13 +362,15 @@ struct ConversationView: View {
             Spacer(minLength: 0)
             if !(store.snapshot?.visuals?.isEmpty ?? true) {
                 icon(presenting ? "Back to conversation" : "Show media", presenting ? "text.bubble" : "photo") {
-                    composerFocused = false; presentingMedia.toggle()
-                }.accessibilityIdentifier("maximizeConversation").disabled(store.snapshot?.approval != nil)
+                    composerFocused = false; presentingMedia.toggle(); if !presentingMedia { restoreAccessibilityFocus(.presentation) }
+                }.accessibilityIdentifier("maximizeConversation").accessibilityFocused($accessibilityFocus, equals: .presentation)
+                    .keyboardShortcut(presenting && !store.showChats && !store.showSettings ? .cancelAction : nil).disabled(store.snapshot?.approval != nil)
             }
-            if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true } }
+            if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true }.accessibilityFocused($accessibilityFocus, equals: .chats) }
             icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }
                 .accessibilityIdentifier("newConversation")
             icon("Connection settings", "ellipsis") { composerFocused = false; store.showSettings = true }
+                .accessibilityFocused($accessibilityFocus, equals: .settings)
         }.padding(.horizontal, 12)
             .background(ConversationColors.header)
             .overlay(alignment: .bottom) { Rectangle().fill(ConversationColors.line).frame(height: 0.5) }
@@ -290,7 +387,7 @@ struct ConversationView: View {
                                 .font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
                                 .disabled(store.busy)
                         }
-                        if store.snapshot != nil && store.messages.isEmpty && tools.isEmpty && (store.snapshot?.visuals?.isEmpty ?? true) && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
+                        if store.snapshot != nil && store.messages.isEmpty && store.draftAttachments.isEmpty && tools.isEmpty && (store.snapshot?.visuals?.isEmpty ?? true) && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
                             VStack(spacing: 12) {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
                                 Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: titleSize, weight: .semibold))
@@ -324,11 +421,21 @@ struct ConversationView: View {
                                                 .accessibilityLabel("Open attachment: " + file.name)
                                                 .accessibilityValue(downloading == file.id ? "Opening" : "")
                                                 .accessibilityIdentifier("attachment-" + file.id)
+                                                .contextMenu {
+                                                    ShareLink(item: SharedConversationAttachment(file: file, chat: chat, store: store), preview: SharePreview(file.name)) {
+                                                        Label("Share file", systemImage: "square.and.arrow.up")
+                                                    }
+                                                }
                                         }
                                     }
                                 }
                                 if message.speaker != "You" { Spacer(minLength: 0) }
                             }.accessibilityElement(children: .contain).accessibilityLabel(message.speaker)
+                                .contextMenu {
+                                    if let text = message.text, !text.isEmpty {
+                                        ShareLink(item: text) { Label("Share message", systemImage: "square.and.arrow.up") }
+                                    }
+                                }
                             if let activity = tools[message.id + 1] {
                                 ConversationTools(tools: activity).id(store.saved.chat)
                             }
@@ -338,8 +445,14 @@ struct ConversationView: View {
                           HStack(alignment: .top, spacing: 0) {
                             Spacer(minLength: geometry.size.width * 0.16)
                             VStack(alignment: .trailing, spacing: 6) {
-                                Text(item.text).font(.system(size: messageSize)).lineSpacing(4).padding(.horizontal, 12).padding(.vertical, 9)
-                                    .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                                if !item.text.isEmpty {
+                                    Text(item.text).font(.system(size: messageSize)).lineSpacing(4).padding(.horizontal, 12).padding(.vertical, 9)
+                                        .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                                }
+                                ForEach(item.files ?? []) { file in
+                                    ConversationAttachmentLabel(file: file).padding(.horizontal, 12).padding(.vertical, 6)
+                                        .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 9))
+                                }
                                 if visibleQueuedMessages.contains(item.id) {
                                     Text("Saved on iPhone").font(.footnote).foregroundStyle(ConversationColors.muted)
                                         .accessibilityHint("Sends automatically when connected.")
@@ -523,6 +636,8 @@ struct ConversationView: View {
             } else {
                 if !currentNotice.isEmpty { notice(currentNotice) }
                 if !voiceActive {
+                    ConversationDraftAttachments(store: store)
+                    if microphoneDenied { microphoneSettings }
                     if let suggestion = store.suggestedMessage {
                         Text(suggestion.text).font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
                             .accessibilityIdentifier("messageSuggestion")
@@ -549,6 +664,8 @@ struct ConversationView: View {
             } else {
                 icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
                     .accessibilityIdentifier("startVoice")
+                    .accessibilityFocused($accessibilityFocus, equals: .voice)
+                ConversationAttachmentPicker(store: store)
                     icon("Speak replies", store.speakReplies ? "speaker.wave.2" : "speaker.slash") { store.toggleSpeakReplies() }
                         .foregroundStyle(store.speakReplies ? ConversationColors.active : ConversationColors.muted)
                         .accessibilityIdentifier("speakReplies")
@@ -566,7 +683,8 @@ struct ConversationView: View {
                 Button { Task { await store.send() } } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 32)).frame(width: 44, height: 44)
                 }.buttonStyle(.plain).accessibilityLabel(store.suggestedMessage == nil ? "Send message" : "Send suggested message").foregroundStyle(ConversationColors.accent)
-                    .disabled((store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.suggestedMessage == nil) || store.saved.chat == nil)
+                    .disabled((store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.suggestedMessage == nil && store.draftAttachments.isEmpty) || store.saved.chat == nil || store.importingAttachments)
+                    .keyboardShortcut(store.showChats && !wide ? nil : KeyboardShortcut(.return, modifiers: .command))
             }
         }.foregroundStyle(ConversationColors.muted)
     }
@@ -595,7 +713,7 @@ struct ConversationView: View {
                 Text("Chats").font(.title2.bold()).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 icon("New chat", "square.and.pencil") { Task { await store.select(nil) } }
-                if !wide { icon("Done", "xmark") { store.showChats = false } }
+                if !wide { icon("Done", "xmark") { store.showChats = false }.keyboardShortcut(.cancelAction) }
             }.padding(.leading, 20).padding(.trailing, 12).padding(.vertical, 8)
             List {
                 if !currentNotice.isEmpty { notice(currentNotice) }
@@ -630,10 +748,22 @@ struct ConversationView: View {
     private func notice(_ text: String) -> some View {
         Text(text).font(.footnote).foregroundStyle(ConversationColors.muted).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("notice")
     }
+    private var microphoneSettings: some View {
+        Button("Open Settings", systemImage: "gear") { openURL(URL(string: UIApplication.openSettingsURLString)!) }
+            .font(.footnote).frame(minHeight: 44)
+            .accessibilityHint("Allow microphone access to start voice.")
+            .accessibilityIdentifier("microphoneSettings")
+    }
     private var settings: some View {
         let rowLayout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout())
         return NavigationStack {
             Form {
+                if microphoneDenied { Section { microphoneSettings }.listRowBackground(ConversationColors.solid) }
+                if let link = conversationLink {
+                    Section {
+                        Button("Copy conversation link", systemImage: "link") { UIPasteboard.general.url = link.url }
+                    }.listRowBackground(ConversationColors.solid)
+                }
                 if !currentNotice.isEmpty { Section { notice(currentNotice) }.listRowBackground(ConversationColors.solid) }
                 if let snapshot = store.snapshot, !snapshot.models.isEmpty {
                     Section {
@@ -658,7 +788,8 @@ struct ConversationView: View {
                     Button { profile = ""; updatingConnection = true } label: {
                         Text("Update connection").fixedSize(horizontal: false, vertical: true)
                     }
-                        .disabled(store.voiceOn || store.voiceStarting)
+                        .disabled(store.voiceOn || store.voiceStarting || store.replyOn || store.replyStarting)
+                        .accessibilityFocused($accessibilityFocus, equals: .updateConnection)
                 }.listRowBackground(ConversationColors.solid)
                 Section {
                     Button(role: .destructive) { forget = true } label: { Text("Disconnect this iPhone").foregroundStyle(ConversationColors.danger) }
@@ -669,7 +800,8 @@ struct ConversationView: View {
                 }.listRowBackground(ConversationColors.solid)
             }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
                 .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false }.keyboardShortcut(.cancelAction) } }
+                .accessibilityAction(.escape) { store.showSettings = false }
                 .sheet(isPresented: $forget) {
                     VStack(spacing: 20) {
                         ScrollView {
@@ -694,10 +826,11 @@ struct ConversationView: View {
                         .presentationDragIndicator(.visible)
                 }
         }.presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large]).presentationDragIndicator(.visible)
-            .sheet(isPresented: $updatingConnection) {
+            .sheet(isPresented: $updatingConnection, onDismiss: { restoreAccessibilityFocus(.updateConnection) }) {
                 NavigationStack {
                     welcome.background(ConversationColors.background).navigationBarTitleDisplayMode(.inline)
-                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { pairing?.cancel(); updatingConnection = false } } }
+                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { pairing?.cancel(); updatingConnection = false }.keyboardShortcut(.cancelAction) } }
+                        .accessibilityAction(.escape) { pairing?.cancel(); updatingConnection = false }
                         .onDisappear { pairing?.cancel(); pairing = nil; profile = "" }
                 }
             }
@@ -711,6 +844,12 @@ private struct ConversationComposer: UIViewRepresentable {
     let font: UIFont
 
     final class TextView: UITextView {
+        override var keyCommands: [UIKeyCommand]? {
+            let escape = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(closeKeyboard))
+            escape.discoverabilityTitle = "Close keyboard"
+            return (super.keyCommands ?? []) + [escape]
+        }
+        @objc private func closeKeyboard() { resignFirstResponder() }
         let hint = UILabel()
         private var laidOutSize = CGSize.zero
         override func layoutSubviews() {
