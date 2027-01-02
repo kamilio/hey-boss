@@ -638,12 +638,7 @@ struct ConversationView: View {
                 if !voiceActive {
                     ConversationDraftAttachments(store: store)
                     if microphoneDenied { microphoneSettings }
-                    if let suggestion = store.suggestedMessage {
-                        Text(suggestion.text).font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
-                            .accessibilityIdentifier("messageSuggestion")
-                        Divider().padding(.vertical, 6)
-                    }
-                    ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize))
+                    ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize), placeholder: store.suggestedMessage?.text ?? "")
                         .frame(minHeight: 24, alignment: .topLeading)
                 }
                 composerControls
@@ -842,6 +837,7 @@ private struct ConversationComposer: UIViewRepresentable {
     @Binding var focused: Bool
     let chat: String?
     let font: UIFont
+    let placeholder: String
 
     final class TextView: UITextView {
         override var keyCommands: [UIKeyCommand]? {
@@ -856,7 +852,7 @@ private struct ConversationComposer: UIViewRepresentable {
             super.layoutSubviews()
             hint.font = font
             hint.isHidden = !text.isEmpty
-            hint.frame = CGRect(origin: bounds.origin, size: CGSize(width: bounds.width, height: ceil(font?.lineHeight ?? 24)))
+            hint.frame = CGRect(origin: bounds.origin, size: hint.sizeThatFits(CGSize(width: bounds.width, height: .greatestFiniteMagnitude)))
             guard bounds.size != laidOutSize else { return }
             laidOutSize = bounds.size
             guard isFirstResponder, let selection = selectedTextRange else { return }
@@ -892,7 +888,7 @@ private struct ConversationComposer: UIViewRepresentable {
         view.tintColor = UIColor(ConversationColors.accent)
         view.accessibilityLabel = "Message"
         view.accessibilityIdentifier = "message"
-        view.hint.text = "Message"
+        view.hint.numberOfLines = 0
         view.hint.textColor = UIColor(ConversationColors.muted)
         view.hint.isAccessibilityElement = false
         view.addSubview(view.hint)
@@ -903,6 +899,9 @@ private struct ConversationComposer: UIViewRepresentable {
         let changedChat = context.coordinator.parent.chat != chat
         context.coordinator.parent = self
         if view.font != font { view.font = font }
+        view.hint.font = font
+        view.hint.text = placeholder
+        view.setNeedsLayout()
         if changedChat || view.text != text {
             context.coordinator.updating = true
             if view.markedTextRange != nil { view.unmarkText() }
@@ -917,7 +916,8 @@ private struct ConversationComposer: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: TextView, context: Context) -> CGSize? {
         guard let width = proposal.width else { return nil }
         let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        let height = max(24, min(ceil(measured.height), ceil(font.lineHeight * 6)))
+        let hintHeight = uiView.text.isEmpty ? uiView.hint.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height : 0
+        let height = max(24, min(ceil(max(measured.height, hintHeight)), ceil(font.lineHeight * 6)))
         return CGSize(width: width, height: min(height, max(24, proposal.height ?? height)))
     }
 }

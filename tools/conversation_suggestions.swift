@@ -53,6 +53,7 @@ func audit() {
     chat.event(["Suggestion":["message":id,"text":"Fix it and test reconnecting."]])
     precondition((call("state")["suggestion"] as? [String:String])?["text"] == "Fix it and test reconnecting.")
     precondition(chat.input.stringValue.isEmpty && chat.send.isEnabled)
+    precondition(chat.input.placeholderString == "Fix it and test reconnecting.")
     chat.window.makeKeyAndOrderFront(nil); chat.window.contentView?.layoutSubtreeIfNeeded()
     var captured = false
     Task { @MainActor in

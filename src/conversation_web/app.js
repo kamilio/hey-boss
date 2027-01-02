@@ -162,7 +162,7 @@ function connection() {
   $('newChat').disabled = !connected;
   for(const row of $('list').children) row.disabled=!connected && (!chatCache.has(row.dataset.chat) || !!voice || !!starting);
   const offered=suggestedMessage();
-  $('suggestion').hidden=!offered; text($('suggestionText'),offered?.text || '');
+  $('draft').placeholder=offered?.text || '';
   $('send').disabled = addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length && !offered); $('attach').disabled = !chat || addingFiles;
   const sendLabel = !connected ? 'Save message for reconnection' : snapshot?.canCancel ? 'Queue message after this reply' : 'Send message';
   $('send').ariaLabel='Send message'; $('send').setAttribute('aria-description',sendLabel); $('send').title=sendLabel;
@@ -541,7 +541,6 @@ function renderState(s,cached=false) {
     visibleImages.disconnect();
     text($('empty').querySelector('h1'),s.heading || 'Start a conversation');
     text($('empty').querySelector('p'),s.hint || '');
-    $('draft').placeholder = s.placeholder || 'Message Hey Boss…';
     button('earlier', s.start>0); button('latest', before!=null);
     const entering = rendered==null || previous?.chat!==s.chat;
     const timeline = $('timeline'), follow = entering || timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight < 70;

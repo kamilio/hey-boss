@@ -14372,7 +14372,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     let hint = NSTextField(wrappingLabelWithString: "")
     private(set) var settings = NSMenuToolbarItem(itemIdentifier: .init("conversation-settings"))
     let input = ConversationComposer()
-    private let suggestionText = NSTextField(wrappingLabelWithString: "")
     private var suggestion: String?
     private var suggestionTurn: UUID?
     private var availableSuggestion: String? {
@@ -14732,11 +14731,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         attachmentStrip.hasHorizontalScroller = true; attachmentStrip.autohidesScrollers = true
         attachmentRow.spacing = 6; attachmentRow.translatesAutoresizingMaskIntoConstraints = false
         attachmentStrip.documentView = attachmentRow
-        suggestionText.font = .systemFont(ofSize: 13); suggestionText.textColor = .labelColor
-        suggestionText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        suggestionText.isHidden = true
-        let entry = NSStackView(views: [attachmentStrip, suggestionText, input])
-        suggestionText.widthAnchor.constraint(equalTo: entry.widthAnchor).isActive = true
+        let entry = NSStackView(views: [attachmentStrip, input])
         NSLayoutConstraint.activate([
             attachmentRow.leadingAnchor.constraint(equalTo: attachmentStrip.contentView.leadingAnchor),
             attachmentRow.topAnchor.constraint(equalTo: attachmentStrip.contentView.topAnchor),
@@ -15635,7 +15630,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         settings.menu = menu
         headline.stringValue = directory == nil ? "Start a conversation" : "Work with Codex"
         hint.stringValue = directory == nil ? "Talk with \(modelName). Type a message or turn on voice." : "Run commands, edit files, and use tools\nwith your configured Codex account."
-        input.placeholderString = directory == nil ? "Message Hey Boss…" : "Message Codex…"
     }
     @objc private func changeModel(_ item: NSMenuItem) {
         guard let model = item.representedObject as? String else { return }
@@ -15866,8 +15860,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         pauseReply.image = NSImage(systemSymbolName: playbackPaused || canResumeHeldReply ? "play.fill" : "pause.fill", accessibilityDescription: nil)
         pauseReply.toolTip = playbackAction; pauseReply.setAccessibilityLabel(playbackAction)
         let offered = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? availableSuggestion : nil
-        suggestionText.isHidden = offered == nil
-        suggestionText.stringValue = offered ?? ""
+        if input.placeholderString != offered {
+            input.placeholderString = offered
+            input.invalidateIntrinsicContentSize()
+        }
         send.isEnabled = pauseID == nil && restoreError == nil && terminal == nil && (acceptsTypedMessage || answering) && (!input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || offered != nil)
         send.toolTip = answering && !turnDone ? "Send follow-up after the current tool · Option-click to queue" : phase == .recording ? "Send typed message instead of recording" : "Send message"
         if offered != nil { send.toolTip = "Send suggested message" }
