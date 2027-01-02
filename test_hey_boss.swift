@@ -10,6 +10,7 @@ import Carbon
 import WebKit
 
 func audit() {
+    signal(SIGPIPE, SIG_IGN)
     // Preserve the last completed check in CI logs if an optimized precondition traps.
     setbuf(stdout, nil)
     let app = NSApplication.shared
