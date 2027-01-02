@@ -766,6 +766,7 @@ final class ConversationStore {
         await sending?.value
         guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
         do {
+            var alreadyStarted = false
             var serverQueue = snapshot?.serverQueue == true
             if snapshot == nil {
                 let state = try await call("state", ["chat": chat])
@@ -784,6 +785,7 @@ final class ConversationStore {
                 guard result["chat"] as? String == chat, result["cancelled"] is Bool else {
                     throw ConversationError("Your Mac has not confirmed removal. Try again.")
                 }
+                alreadyStarted = result["cancelled"] as? Bool == false
                 refreshing = nil // Discard polls captured before the queue changed.
             }
             var next = saved
@@ -793,6 +795,11 @@ final class ConversationStore {
             if awaitingReply[chat]?.caseInsensitiveCompare(id) == .orderedSame { awaitingReply[chat] = nil }
             if snapshot?.chat == chat { snapshot?.queue?.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame } }
             notice = ""; await refresh()
+            if alreadyStarted, transport === currentTransport, selection == currentSelection {
+                notice = snapshot?.turn?.caseInsensitiveCompare(id) == .orderedSame && replyActive
+                    ? "This message already started. Use Stop reply to stop it."
+                    : "This message has already been sent."
+            }
         } catch {
             if transport === currentTransport, selection == currentSelection, !Task.isCancelled {
                 if retryableTransportError(error) { connected = false }

@@ -153,6 +153,27 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(store.messages.filter { $0.phoneID == firstID }.count, 1)
     }
 
+    @MainActor func testRemovingQueueThatAlreadyStartedOffersStopWithoutClaimingRemoval() async throws {
+        _ = try await fixture(["reset": true, "holdQueue": true, "holdReply": true])
+        try Connection.profile(await fixtureProfile()).save()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh(); if store.speakReplies { store.toggleSpeakReplies() }
+        store.draft = "This queue item starts before removal."
+        await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty && store.snapshot?.queue?.count == 1 }
+        let item = try XCTUnwrap(store.snapshot?.queue?.first)
+        let chat = try XCTUnwrap(store.saved.chat)
+        _ = try await store.call("resume_queue", ["chat": chat])
+        await store.removeQueued(item.id, chat: chat)
+        XCTAssertTrue(store.replyActive)
+        XCTAssertEqual(store.snapshot?.turn, item.id)
+        XCTAssertTrue(store.notice.contains("already started"))
+        XCTAssertTrue(store.notice.contains("Stop reply"))
+        XCTAssertTrue(store.snapshot?.queue?.isEmpty == true)
+    }
+
     @MainActor func testStaleCancelAndChatSwitchCannotConfirmWrongTurn() async throws {
         _ = try await fixture(["reset": true, "holdReply": true])
         try Connection.profile(await fixtureProfile()).save()
