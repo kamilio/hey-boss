@@ -136,13 +136,13 @@ function connection() {
   modelSettings();
   text($('connectionRoute'),connected ? route : 'Reconnecting');
   const buffered=voice && (voice.blocks.length || voice.input.length>12);
-  if(voice) {
+  if(voice && !voice.playbackOnly) {
     const stalled=!voice.muted && !voice.full && !voice.switching && performance.now()-voice.lastCapture>2000;
     if(stalled && !voice.stalled)voice.stalls++;
     voice.stalled=stalled;
     if($('settingsSheet').open)audioHealth(voice);
   }
-  const capture=voice?.full ? 'Storage full · recording paused' : voice?.interrupted || voice?.track.getAudioTracks()[0]?.muted || (voice && performance.now()-voice.lastCapture>2000) ? 'Audio paused' :
+  const capture=voice?.playbackOnly ? 'Spoken replies paused' : voice?.full ? 'Storage full · recording paused' : voice?.interrupted || voice?.track?.getAudioTracks()[0]?.muted || (voice && performance.now()-voice.lastCapture>2000) ? 'Audio paused' :
     voice?.muted ? 'Muted' : 'Recording';
   $('connectionStatus').hidden=connected!==false && !voice?.disconnected && !voice?.full;
   text($('connection'), voice?.full ? capture : voice?.disconnected ? capture+' · reconnecting…' : connected===false ? 'Offline · messages saved on this device' : '');
@@ -154,7 +154,9 @@ function connection() {
   for(const id of ['mute','pause','interrupt']) $(id).disabled=!!voice?.disconnected;
   $('mute').disabled ||= !!voice?.pendingMute;
   $('talk').disabled = releasePreparing || !!starting || (voice ? !voice.interrupted && (voice.disconnected || snapshot?.voice.phase!=='recording') : !connected || (!!snapshot && snapshot.voice.phase!=='idle'));
-  if(starting) { $('talk').dataset.phase='starting'; $('talk').ariaLabel='Starting voice'; }
+  updateSpeakReplies();
+  if(voice?.playbackOnly)$('talk').disabled=!!starting || !connected || snapshot?.voice.phase!=='idle';
+  if(starting) { $('talk').dataset.phase='starting'; $('talk').ariaLabel=starting.playbackOnly?'Starting spoken replies':'Starting voice'; }
   if(!connected && !voice) text($('status'),connected===null ? 'Connecting…' : 'Offline');
   $('fresh').disabled = !connected; $('history').disabled = !connected && !chatCache.size;
   $('newChat').disabled = !connected;
@@ -169,7 +171,7 @@ function connection() {
   const streaming=phase==='thinking' && snapshot?.canCancel && ['Hey Boss','Codex'].includes($('messages').querySelector('article:last-of-type')?.speaker);
   const muted=!!v?.listeningPaused || $('talk').hasAttribute('data-muted');
   const paused=!!v?.playbackPaused || $('talk').hasAttribute('data-paused');
-  const duet=!!voice;
+  const duet=!!voice && !voice.playbackOnly;
   const capturing=duet && !voice.muted && !voice.interrupted && !voice.full && voice.ctx.state==='running' && voice.track.getAudioTracks().some(track=>track.readyState==='live' && !track.muted);
   const processing=!!starting || connected && !voice?.disconnected && !v?.approval && !paused && (v?.processing ?? ['starting','decoding','thinking'].includes(phase));
   const icon=v?.approval ? 'approval' : muted ? 'muted' : paused ? 'pause' :
@@ -274,7 +276,7 @@ async function flushQueue() {
           const data=await fileURL(stored.data,file.type);
           await api('upload',{chat:item.chat,file,data:data.slice(data.indexOf(',')+1)});
         }
-        const result=await api('send',{chat:item.chat,text:item.text,message:item.id,files:(item.files || []).map(f=>f.id)});
+        const result=await api('send',{chat:item.chat,text:item.text,message:item.id,files:(item.files || []).map(f=>f.id),speakReply:voice?.playbackOnly && item.speechSession===voice.id});
         if(result.accepted?.toLowerCase()!==item.id) continue;
         sent=true;waiting.delete(item.chat);
         localStorage.removeItem(queuePrefix+item.id);
@@ -458,27 +460,27 @@ async function refresh() {
   return renderState(s);
 }
 function renderVoice(s,previous) {
-  const v = s.voice, mine = !!voice && s.mine;
+  const v = s.voice, mine = !!voice && s.mine, listening = mine && !voice.playbackOnly;
   $('empty').hidden = v.phase!=='idle' || s.end>0;
   text($('status'), v.approval ? (mine ? 'Approval needed' : 'Approve on your Mac') : v.phase === 'idle' ? (v.detail || 'Ready') : v.message);
   const recording = mine && v.phase === 'recording';
-  $('talk').ariaLabel = recording ? 'Send voice message' : mine ? v.message || 'Voice active' : 'Start voice';
+  $('talk').ariaLabel = recording ? 'Send voice message' : listening ? v.message || 'Voice active' : 'Start voice';
   $('talk').dataset.phase = v.phase;
   const paused = v.phase==='paused' || !!s.paused && !['listening','recording'].includes(v.phase);
   const muted = !!(mine && voice.pendingMute || s.muted);
-  text($('voice-label'), !mine ? '' : muted ? 'Muted' : paused ? 'Paused' : recording ? 'Recording · Send' :
+  text($('voice-label'), !listening ? '' : muted ? 'Muted' : paused ? 'Paused' : recording ? 'Recording · Send' :
     ({listening:'Listening',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking'})[v.phase] || '');
   $('talk').toggleAttribute('data-paused',paused);
   $('talk').toggleAttribute('data-muted',muted);
   $('talk').disabled = !!starting || (!mine && v.phase !== 'idle');
   if (mine) voice.setMuted(s.muted);
-  button('mute', mine && v.phase !== 'starting', v.listeningPaused != null
+  button('mute', listening && v.phase !== 'starting', v.listeningPaused != null
     ? (mine && voice.pendingMute || v.listeningPaused ? 'Resume listening' : 'Pause listening') : (muted ? 'Unmute microphone' : 'Mute microphone'),
     muted ? 'muted' : 'mic');
   $('mute').toggleAttribute('data-active',muted);
   button('pause', mine && (s.canPause ?? v.phase === 'speaking'), s.paused ? 'Resume reply' : 'Pause reply',s.paused ? 'play' : 'pause');
-  button('interrupt', mine && v.interrupt, 'Speak now','mic');
-  button('end', !!voice || !!starting, starting ? 'Cancel voice start' : 'End voice');
+  button('interrupt', listening && v.interrupt, 'Speak now','mic');
+  button('end', (!!voice && !voice.playbackOnly) || (!!starting && !starting.playbackOnly), starting ? 'Cancel voice start' : 'End voice');
   button('cancel', !!s.canCancel);
   button('resumeQueue', !!s.queuePaused && !!s.queue?.length);
   if (previous?.passage !== s.passage || previous?.spoken !== s.spoken) {
@@ -701,6 +703,7 @@ function cleanup(v) {
   } else closeAudio();
   if (voice === v) voice = null;
   if (starting === v) starting = null;
+  updateSpeakReplies();
   document.body.classList.remove('voice-active');
   button('pocket',false);$('pocketLock').close();
   $('talk').disabled = false; $('talk').ariaLabel = 'Start voice'; $('talk').dataset.phase = 'idle';
@@ -755,7 +758,7 @@ function captureFrame(v,frame) {
   });
 }
 function resetVoiceChat(v) {
-  v.epoch++; clearCapture(v); v.mic.port.postMessage(true);
+  v.epoch++; clearCapture(v); v.mic?.port.postMessage(true);
   for(const node of v.nodes) { try { node.stop(); } catch {} }
   v.nodes.clear(); v.segments=[]; v.gen=-1; v.played=v.received=0; v.end=v.ctx.currentTime;
   v.muted=true;
@@ -965,20 +968,25 @@ async function pump(v) {
     }
   }
 }
-async function start() {
+async function start(playbackOnly=false) {
   if(releasePreparing)return;
   if (starting || voice || !chat) return;
+  if(playbackOnly && !snapshot?.supportsSpokenReplies)throw Error('Update Hey Boss on your Mac to speak typed replies.');
   const selected = chat;
   $('notice').textContent = '';
-  if (!navigator.mediaDevices?.getUserMedia) throw Error('Open the trusted HTTPS address in Safari to use the microphone.');
-  if(navigator.audioSession)navigator.audioSession.type='play-and-record';
-  const ctx = new AudioContext(), v = {ctx,id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],blocks:[],blockNumber:0,inputSequence:0,packet:null,gen:-1,played:0,received:0,end:0,epoch:0};
+  if (!playbackOnly && !navigator.mediaDevices?.getUserMedia) throw Error('Open the trusted HTTPS address in Safari to use the microphone.');
+  if(navigator.audioSession)navigator.audioSession.type=playbackOnly?'playback':'play-and-record';
+  const ctx = new AudioContext(), v = {ctx,playbackOnly,setMuted:()=>{},id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],blocks:[],blockNumber:0,inputSequence:0,packet:null,gen:-1,played:0,received:0,end:0,epoch:0};
+  starting = v; updateSpeakReplies(); $('talk').disabled = true; button('end',!playbackOnly,'Cancel voice start');
+  $('talk').dataset.phase='starting'; $('talk').ariaLabel=playbackOnly?'Starting spoken replies':'Starting voice';
   v.gaps=v.longestGap=v.stalls=0;
-  starting = v; $('talk').disabled = true; button('end',true,'Cancel voice start');
-  $('talk').dataset.phase='starting'; $('talk').ariaLabel='Starting voice';
   connection();
   try {
     // Unlock output inside the tap, before waiting for microphone permission.
+    if(playbackOnly) {
+      await ctx.resume();
+      v.output=ctx.createGain();v.output.connect(ctx.destination);
+    } else {
     await Promise.all([ctx.resume(),
       // Safari's voice processing ducks playback when the microphone hears noise.
       // Send the actual playback reference to the Mac's echo canceller instead.
@@ -1020,28 +1028,29 @@ async function start() {
     };
     track.onmute=track.onunmute=()=>{if(!v.closed)connection();};
     track.onended = () => { if (!v.closed) void stop(v).catch(()=>{}); };
+    }
     await finishStop();
     if(v.closed)return;
     sessionStorage.setItem('conversation-voice',v.id);
     let ready;
     v.setMuted(true);
     while(!v.closed) {
-      try { ready=await api('start',{session:v.id,chat:selected,duplex:true,keepRecording:true}); }
+      try { ready=await api('start',{session:v.id,chat:selected,duplex:!playbackOnly,keepRecording:!playbackOnly,playbackOnly}); }
       catch(e) { if(!e.retryable)throw e; ready={pending:true}; }
       if(!ready.pending)break;
       await new Promise(resolve=>setTimeout(resolve,500));
     }
     if (v.closed) { stopping=v.id; await finishStop(); return; }
-    if(!ready.duplex || !ready.inputAcknowledged)throw Error('Update Hey Boss on your Mac to use this version of voice.');
+    if(playbackOnly ? !ready.playbackOnly : !ready.duplex || !ready.inputAcknowledged)throw Error('Update Hey Boss on your Mac to use this version of voice.');
     v.setMuted(false);
     v.batch=ready.inputBytes>=30720 ? 6 : 3;
-    voice = v; starting = null; captureActive(v); pump(v);
-    button('end',true,'End voice');
-    $('empty').hidden=true;$('talk').disabled=true;$('talk').ariaLabel='Listening';$('talk').dataset.phase='listening';
+    voice = v; starting = null; if(!playbackOnly)captureActive(v); pump(v);
+    button('end',!playbackOnly,'End voice');updateSpeakReplies();
+    $('empty').hidden=true;$('talk').disabled=true;$('talk').ariaLabel=playbackOnly?'Start voice':'Listening';$('talk').dataset.phase=playbackOnly?'idle':'listening';
     ctx.onstatechange=()=>{
       if(v.closed)return;
       if(ctx.state!=='running') {v.interrupted=true;disconnect(v);connection();}
-      else {captureActive(v);pump(v);}
+      else {if(!v.playbackOnly)captureActive(v);pump(v);}
     };
     document.body.classList.add('voice-active');button('pocket',true);holdScreen(v);
     await refresh().catch(e=>notice(e,true));
@@ -1288,7 +1297,21 @@ $('visualStage').onpointermove=e=>{
 };
 for(const event of ['pointerup','pointercancel'])$('visualStage').addEventListener(event,e=>touches.delete(e.pointerId));
 // Start the AudioContext synchronously in the Safari user gesture.
+$('speakReplies').onclick = () => {
+  const output=voice || starting;
+  if(output?.playbackOnly)return stop(output).then(refresh).catch(notice);
+  if(!output)return start(true).catch(notice);
+};
+function updateSpeakReplies() {
+  const output=voice || starting, enabled=!!output?.playbackOnly;
+  const button=$('speakReplies');
+  button.setAttribute('aria-pressed',String(enabled));
+  button.title='Speak replies · '+(enabled?'On':'Off');
+  button.querySelector('use').setAttribute('href',enabled?'#i-speaker':'#i-speaker-off');
+  button.disabled=!enabled && (!connected || !!output || !snapshot?.supportsSpokenReplies);
+}
 $('talk').onclick = () => {
+  if(voice?.playbackOnly)return stop(voice).then(()=>start()).catch(notice);
   if (!voice) return start().catch(notice);
   if(voice.interrupted)return voice.ctx.resume().catch(notice);
   const action = !voice.disconnected && snapshot.voice.phase==='recording' ? api('finish') : stop(voice);
@@ -1344,7 +1367,7 @@ $('composer').onsubmit = async e => {
   e.preventDefault(); const offered=suggestedMessage(), text=$('draft').value.trim() || offered?.text || ''; if(addingFiles) return;
   try {
     const files=draftFiles(chat);if(!text && !files.length)return;
-    const item={id:crypto.randomUUID(),chat:chat || null,text,files,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
+    const item={id:crypto.randomUUID(),chat:chat || null,text,files,speechSession:voice?.playbackOnly?voice.id:undefined,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
     localStorage.setItem(queuePrefix+item.id,JSON.stringify(item));
     if(snapshot?.chat===chat)consumedSuggestion=snapshot.suggestion?.id || null;
     localStorage.removeItem(filesKey(chat));renderAttachments();

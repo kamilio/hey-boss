@@ -65,6 +65,8 @@ struct PhoneRequest: Codable {
     let file: ConversationFile?
     let data: String?
     let files: [UUID]?
+    var playbackOnly: Bool? = nil
+    var speakReply: Bool? = nil
 }
 
 struct Request: Codable {
@@ -8253,6 +8255,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     var phoneSession: UUID?
     var phoneDuplex = false
     var phoneKeepRecording = false
+    var playbackOnly = false
     static let phoneInputBytes = 32768
     private var phoneActivity: NSObjectProtocol?
     private var phoneHeartbeat = ProcessInfo.processInfo.systemUptime
@@ -8309,6 +8312,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
     func exchange(_ request: PhoneRequest, capture: Bool = true) throws -> [String: Any] {
         guard !stopped else { throw StorageError(description: "Voice session ended.") }
+        guard !playbackOnly || request.pcm == nil else { throw StorageError(description: "Spoken replies do not accept microphone audio.") }
         phoneConnected()
         if let encoded = request.pcm {
             guard let bytes = Data(base64Encoded: encoded), bytes.count <= Self.phoneInputBytes, bytes.count % (phoneDuplex ? 4 : 2) == 0 else {
@@ -8568,6 +8572,17 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
 
     var conversation = false
+    func startPlayback() throws {
+        playbackOnly = true
+        if phoneSession != nil {
+            phoneConnected()
+            phoneWatchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.checkPhoneHeartbeat() }
+        } else {
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: nil)
+            try engine.start()
+        }
+    }
     func listen(cli: String, duplex: Bool = false) throws -> FileHandle {
         let worker = Process(), input = Pipe(), output = Pipe()
         self.worker = worker
@@ -8813,7 +8828,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
     func reactivate(cli: String, play: Bool) throws {
         guard suspended else { return }
-        if tapped || phoneSession != nil { _ = try listen(cli: cli, duplex: tapped || phoneDuplex) }
+        if !playbackOnly && (tapped || phoneSession != nil) { _ = try listen(cli: cli, duplex: tapped || phoneDuplex) }
         inputSince.withLock { $0 = mach_absolute_time() }
         if restartEngine { try engine.start() }
         suspended = false
@@ -8830,6 +8845,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         worker = nil
     }
     func resetInput(cli: String) throws {
+        guard !playbackOnly else { return }
         inputSince.withLock { $0 = .max }
         closeDetector()
         _ = try listen(cli: cli, duplex: tapped || phoneDuplex)
@@ -14207,6 +14223,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     catch { if target.phase == .idle { target.sessionLock = nil }; throw error }
                     if source.recording != nil { source.endRecording("conversation switch") }
                     source.audio = nil; source.heldReply = false; source.reading = false; source.playbackPaused = false; source.speech.removeAll()
+                    source.speakReply = false; source.spokenQueue.removeAll()
                     if let (label, _) = source.lit { source.highlight(label,nil) }
                     audio.stopPlayback()
                     if target.recording != nil { target.endRecording("microphone handoff") }
@@ -14259,6 +14276,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if movingAudio != nil, old.recording != nil { old.endRecording("conversation switch") }
             let audio = movingAudio
             if audio != nil { old.audio = nil; old.heldReply = false; old.reading = false; old.playbackPaused = false; old.speech.removeAll() }
+            if audio?.playbackOnly == true {
+                target.speakReplies = old.speakReplies; old.speakReplies = false
+                old.speakReply = false; old.spokenQueue.removeAll()
+            }
             if let (label, _) = old.lit { old.highlight(label, nil) }
             if let sheet = old.approvalSheet, sheet.window.sheetParent != nil {
                 old.approvalSheet = nil; old.window.endSheet(sheet.window)
@@ -14323,6 +14344,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var refreshingHistory = false
     let status = ConversationStatus(labelWithString: "")
     let meter = ConversationMeter()
+    let speakRepliesButton = NSButton()
+    private(set) var speakReplies = false
+    private var speakReply = false
+    private var spokenQueue: Set<UUID> = []
+    private var narratesReply: Bool { audio != nil && (audio?.playbackOnly != true || speakReply) }
     let listenNext = NSButton()
     let muteMic = NSButton()
     let pauseReply = NSButton()
@@ -14696,6 +14722,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let voiceStatus = NSStackView(views: [status, queueMenu, muteMic, pauseReply, listenNext, stopReply, endVoice, send])
         voiceStatus.alignment = .centerY; voiceStatus.spacing = 2
         meter.target = self; meter.action = #selector(toggle)
+        speakRepliesButton.bezelStyle = .accessoryBarAction; speakRepliesButton.isBordered = false
+        speakRepliesButton.setButtonType(.toggle)
+        speakRepliesButton.imagePosition = .imageOnly
+        speakRepliesButton.target = self; speakRepliesButton.action = #selector(toggleSpeakReplies)
+        speakRepliesButton.setAccessibilityLabel("Speak replies")
         for view in [scroll,welcome,dock] { view.translatesAutoresizingMaskIntoConstraints = false; body.addSubview(view) }
         attachmentStrip.drawsBackground = false; attachmentStrip.scrollerStyle = .overlay
         attachmentStrip.hasHorizontalScroller = true; attachmentStrip.autohidesScrollers = true
@@ -14715,7 +14746,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         ])
         refreshAttachments()
         entry.orientation = .vertical; entry.alignment = .leading; entry.spacing = 6
-        for view in [entry,meter,voiceStatus] { view.translatesAutoresizingMaskIntoConstraints = false; panel.addSubview(view) }
+        for view in [entry,meter,speakRepliesButton,voiceStatus] { view.translatesAutoresizingMaskIntoConstraints = false; panel.addSubview(view) }
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: body.safeAreaLayoutGuide.topAnchor), scroll.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 24), scroll.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -24), scroll.bottomAnchor.constraint(equalTo: dock.topAnchor, constant: -8),
             turns.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor), turns.topAnchor.constraint(equalTo: scroll.contentView.topAnchor), turns.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
@@ -14724,7 +14755,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             entry.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 16), entry.topAnchor.constraint(equalTo: panel.topAnchor, constant: 14), entry.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -16), input.widthAnchor.constraint(equalTo: entry.widthAnchor),
             input.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             meter.leadingAnchor.constraint(equalTo: input.leadingAnchor), meter.heightAnchor.constraint(equalToConstant: 36),
-            voiceStatus.leadingAnchor.constraint(greaterThanOrEqualTo: meter.trailingAnchor, constant: 8), voiceStatus.centerYAnchor.constraint(equalTo: meter.centerYAnchor),
+            speakRepliesButton.leadingAnchor.constraint(equalTo: meter.trailingAnchor, constant: 4), speakRepliesButton.centerYAnchor.constraint(equalTo: meter.centerYAnchor),
+            speakRepliesButton.widthAnchor.constraint(equalToConstant: 32), speakRepliesButton.heightAnchor.constraint(equalToConstant: 32),
+            voiceStatus.leadingAnchor.constraint(greaterThanOrEqualTo: speakRepliesButton.trailingAnchor, constant: 4), voiceStatus.centerYAnchor.constraint(equalTo: meter.centerYAnchor),
             meter.topAnchor.constraint(equalTo: input.bottomAnchor, constant: 8), meter.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -10), voiceStatus.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -12)
         ])
         caption.media.close.target = self; caption.media.close.action = #selector(hideMedia)
@@ -15227,7 +15260,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         if p.action == "state" {
             let end = min(messages.count, max(0, p.before ?? messages.count)), start = max(0, end - Self.pageSize)
-            var result: [String:Any] = ["revision":phoneRevision, "start":start, "end":end,
+            var result: [String:Any] = ["playbackOnly":audio?.playbackOnly == true, "supportsSpokenReplies":true, "revision":phoneRevision, "start":start, "end":end,
                 "model":model, "models":directory == nil ? Self.models.map { ["id":$0.id,"name":$0.name] } : [], "canSelectModel":canSelectModel,
                 "queuedSend":true, "serverQueue":true, "queuePaused":queuePaused, "turn":activeTurn?.uuidString ?? NSNull(),
                 "suggestion":availableSuggestion.flatMap { text in activeTurn.map { ["id":$0.uuidString,"text":text] } } ?? NSNull(),
@@ -15344,6 +15377,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     }
                     queuedMessages.append(QueuedMessage(id: id, text: text, capture: nil, phone: true, files:files))
                     guard save() else { queuedMessages.removeLast(); throw StorageError(description: status.stringValue) }
+                    if owns, audio?.playbackOnly == true, p.speakReply == true { spokenQueue.insert(id) }
                     updateComposerActions()
                     if !answering || turnDone { resumeQueued() }
                     return ["accepted":id.uuidString]
@@ -15351,7 +15385,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 guard beginSession() else { throw StorageError(description: status.stringValue) }
                 interruptPlayback()
                 phonePresentation = true
-                guard respond(text, phoneID: p.message, files:files) else { throw StorageError(description: status.stringValue) }
+                guard respond(text, phoneID: p.message, files:files, speakReply: owns && p.speakReply == true) else { throw StorageError(description: status.stringValue) }
                 return p.message.map { ["accepted":$0.uuidString] } ?? [:]
             }
         }
@@ -15362,12 +15396,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if p.action == "start" {
                 guard let session = p.session else { throw StorageError(description: "Missing voice session.") }
                 if owns, let audio {
-                    return ["chat":selected.uuidString, "duplex":audio.phoneDuplex, "inputAcknowledged":true, "inputBytes":ReviewAudio.phoneInputBytes]
+                    return ["chat":selected.uuidString, "playbackOnly":audio.playbackOnly, "duplex":audio.phoneDuplex, "inputAcknowledged":!audio.playbackOnly, "inputBytes":ReviewAudio.phoneInputBytes]
                 }
                 // Dictation and CLI turns finish in their own context. The phone
                 // keeps its start cancellable and retries without recording yet.
                 guard pauseID == nil, terminal == nil else { return ["pending":true] }
-                guard Transcription.available else { throw StorageError(description: "Install Hey Talk to enable local speech recognition on the Mac.") }
+                guard p.playbackOnly == true || Transcription.available else { throw StorageError(description: "Install Hey Talk to enable local speech recognition on the Mac.") }
                 guard beginSession() else { throw StorageError(description: status.stringValue) }
                 let remote = ReviewAudio(); remote.conversation = true; remote.phoneSession = session
                 phoneOrientation = p.orientation == "landscape" ? "landscape" : "portrait"
@@ -15375,7 +15409,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 remote.phoneKeepRecording = p.keepRecording == true
                 remote.setHeadphoneOutput(!remote.phoneDuplex)
                 remote.failed = { [weak self] message in self?.stop(message) }
-                do { _ = try remote.listen(cli: cli, duplex: remote.phoneDuplex) } catch { remote.stop(); throw error }
+                do {
+                    if p.playbackOnly == true { try remote.startPlayback() }
+                    else { _ = try remote.listen(cli: cli, duplex: remote.phoneDuplex) }
+                } catch { remote.stop(); throw error }
                 if recording != nil { endRecording("microphone handoff") }
                 let previous = phase
                 interruptPlayback(); heldReply = false
@@ -15384,7 +15421,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 connect(remote)
                 if previous == .decoding { state(.decoding, "Transcribing…") }
                 else if previous == .thinking || (previous == .speaking && !turnDone) { state(.thinking, "Thinking…") }
-                return ["chat":selected.uuidString, "duplex":remote.phoneDuplex, "inputAcknowledged":true, "inputBytes":ReviewAudio.phoneInputBytes]
+                return ["chat":selected.uuidString, "playbackOnly":remote.playbackOnly, "duplex":remote.phoneDuplex, "inputAcknowledged":!remote.playbackOnly, "inputBytes":ReviewAudio.phoneInputBytes]
             } else if p.action == "new" {
                 guard selectDirectory(nil) else { throw StorageError(description: status.stringValue) }
             } else {
@@ -15704,11 +15741,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         case .speaking: label = playbackPaused ? "Paused" : "Speaking"
         }
         var result: [String: Any] = ["active": window.isKeyWindow || phase != .idle, "phase": phase.rawValue,
-                "microphone": !micMuted && (phase == .starting || (audio != nil && audio?.stopped == false)),
+                "microphone": audio?.playbackOnly != true && !micMuted && (phase == .starting || (audio != nil && audio?.stopped == false)),
                 "processing": voiceProcessing,
                 "approval": approvalSheet != nil,
                 "message": approvalSheet == nil ? (playbackPaused ? "Paused" : label) : "Needs approval", "detail": status.stringValue, "action": action, "interrupt": canListenNext && approvalSheet == nil]
-        if restoreError == nil, !micMuted, audio != nil {
+        if restoreError == nil, !micMuted, audio != nil, audio?.playbackOnly != true {
             result["selection_chat"] = selected.uuidString
         }
         if canPauseListening { result["listeningPaused"] = micMuted }
@@ -15716,7 +15753,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return result
     }
     private var canPauseListening: Bool {
-        pauseID == nil && audio?.stopped == false && (phase == .listening || phase == .recording)
+        pauseID == nil && audio?.stopped == false && audio?.playbackOnly != true && (phase == .listening || phase == .recording)
     }
     private var canPausePlayback: Bool {
         pauseID == nil && approvalSheet == nil && audio?.stopped == false && answering
@@ -15744,7 +15781,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func windowDidBecomeKey(_ notification: Notification) {
         publishVoiceStatus()
         onMain { [weak self] in
-            guard let self, self.pauseID == nil, self.window.isKeyWindow, self.audio == nil, self.standby == nil,
+            guard let self, !self.speakReplies, self.pauseID == nil, self.window.isKeyWindow, self.audio == nil, self.standby == nil,
                   AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
             let mic = ReviewAudio()
             mic.conversation = true
@@ -15782,7 +15819,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var activeTurn: UUID? { didSet { phoneChanged() } }
     private var turnAccepted = false
     private var canListenNext: Bool {
-        pauseID == nil && audio != nil && answering && (turnDone || directory == nil || turnAccepted || messageLabel != nil || lastMessage?.isEmpty == false)
+        pauseID == nil && audio != nil && audio?.playbackOnly != true && answering && (turnDone || directory == nil || turnAccepted || messageLabel != nil || lastMessage?.isEmpty == false)
     }
     private var acceptsTypedMessage: Bool { phase == .idle || phase == .listening || phase == .recording || (turnDone && answering) }
     @objc private func updateBackgroundEscape() {
@@ -15809,10 +15846,16 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         updateBackgroundEscape()
         updateWaiting()
-        meter.show(phase, microphone: audio?.stopped == false, processing: voiceProcessing, paused: playbackPaused, muted: micMuted)
+        meter.show(phase, microphone: audio?.stopped == false && audio?.playbackOnly != true, processing: voiceProcessing, paused: playbackPaused, muted: micMuted)
+        speakRepliesButton.image = NSImage(systemSymbolName: speakReplies ? "speaker.wave.2" : "speaker.slash", accessibilityDescription: nil)
+        speakRepliesButton.contentTintColor = speakReplies ? .controlAccentColor : .secondaryLabelColor
+        speakRepliesButton.state = speakReplies ? .on : .off
+        speakRepliesButton.toolTip = "Speak replies · " + (speakReplies ? "On" : "Off")
+        speakRepliesButton.setAccessibilityValue(speakReplies ? "On" : "Off")
+        speakRepliesButton.isEnabled = audio == nil || (audio?.playbackOnly == true && audio?.phoneSession == nil)
         meter.isEnabled = pauseID == nil && (phase == .idle || phase == .starting || phase == .recording)
-        endVoice.isHidden = pauseID != nil || (audio == nil && phase != .starting)
-        muteMic.isHidden = pauseID != nil || audio == nil || audio?.stopped == true || phase == .starting
+        endVoice.isHidden = pauseID != nil || audio?.playbackOnly == true || (audio == nil && phase != .starting)
+        muteMic.isHidden = pauseID != nil || audio == nil || audio?.playbackOnly == true || audio?.stopped == true || phase == .starting
         let action = canPauseListening ? (micMuted ? "Resume listening" : "Pause listening") : (micMuted ? "Unmute microphone" : "Mute microphone")
         let symbol = micMuted ? "mic.slash.fill" : "mic.slash"
         muteMic.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -15860,6 +15903,26 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private var canResumeHeldReply: Bool { heldReply && phase == .listening && pauseID == nil && approvalSheet == nil && audio?.stopped == false }
     @objc private func stopVoice() { stop("Voice off") }
+    @objc func toggleSpeakReplies() {
+        guard audio == nil || (audio?.playbackOnly == true && audio?.phoneSession == nil) else { return }
+        speakReplies.toggle()
+        releaseStandby()
+        if !speakReplies { stopSpokenReplies() }
+        updateComposerActions()
+    }
+    private func prepareSpokenReply() {
+        guard speakReplies, audio == nil else { return }
+        let output = ReviewAudio()
+        do { try output.startPlayback(); connect(output) }
+        catch { output.stop(); status.stringValue = error.localizedDescription }
+    }
+    private func stopSpokenReplies() {
+        speakReply = false; spokenQueue.removeAll()
+        guard audio?.playbackOnly == true else { return }
+        interruptPlayback(); heldReply = false
+        audio?.stop(); audio = nil
+        state(answering && !turnDone ? .thinking : .idle, answering && !turnDone ? "Thinking…" : "Voice off")
+    }
     func setPlaybackPaused(_ paused: Bool, source: String = "Hey Boss") {
         guard let audio, canPausePlayback, playbackPaused != paused else { return }
         playbackPaused = paused
@@ -15868,7 +15931,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         showControlToast?(source, playbackPaused ? "Reply paused" : "Reply resumed", playbackPaused ? "pause.fill" : "play.fill", pauseReply)
     }
     @objc func toggleMute() {
-        guard let audio, !audio.stopped, phase != .starting else { return }
+        guard let audio, !audio.playbackOnly, !audio.stopped, phase != .starting else { return }
         if phase == .listening || phase == .recording { setListeningPaused(!micMuted); return }
         audio.muteInput(!micMuted)
         updateComposerActions()
@@ -15890,6 +15953,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let oldCapture = pendingCapture, oldSelections = selections
             input.stringValue = ""; pendingCapture = nil; selections = []
             guard save() else { queuedMessages.removeLast(); input.stringValue = text; pendingCapture = oldCapture; selections = oldSelections; return }
+            if speakReplies { spokenQueue.insert(queued.id) }
             updateComposerActions()
             if !answering || turnDone { resumeQueued() }
             return
@@ -15897,7 +15961,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         if phase == .recording { discardPendingSpeech() }
         interruptPlayback()
         phonePresentation = false
-        input.stringValue = ""; respond(text)
+        prepareSpokenReply()
+        input.stringValue = ""; respond(text, speakReply: speakReplies)
     }
     @objc func stopCurrentReply() {
         suggestion = nil; suggestionTurn = nil
@@ -15905,7 +15970,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         interruptPlayback(); heldReply = false
         cancelTurn()
         turnDone = true
-        save(); state(audio == nil ? .idle : .listening, "Reply stopped")
+        save(); state(audio == nil || audio?.playbackOnly == true ? .idle : .listening, "Reply stopped")
     }
     @objc private func removeQueued(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let id = UUID(uuidString: raw) else { return }
@@ -15932,8 +15997,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         queuedMessages.removeFirst()
         if next.phone != true { pendingCapture = next.capture }
         phonePresentation = next.phone == true
+        if next.phone != true { prepareSpokenReply() }
         // respond saves the receipt and removal in the same chat checkpoint.
-        if !respond(next.text, phoneID: next.id, files:next.files ?? []) {
+        if !respond(next.text, phoneID: next.id, files:next.files ?? [], speakReply: spokenQueue.remove(next.id) != nil) {
             if !messages.contains(where: { $0.phoneID == next.id }) { queuedMessages.insert(next, at: 0) }
             queuePaused = true; save()
         }
@@ -15970,6 +16036,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         openVoiceInput()
     }
     private func openVoiceInput() {
+        if audio?.playbackOnly == true { stopSpokenReplies() }
+        speakReplies = false
         state(.starting, "Starting…")
         window.displayIfNeeded()
         guard Transcription.available else { state(.idle, "Install Hey Talk to enable local speech recognition."); return }
@@ -15994,6 +16062,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     func voiceFailed(_ message: String) {
         guard let audio else { return }
+        if audio.playbackOnly {
+            stopSpokenReplies(); speakReplies = false; status.stringValue = message; updateComposerActions(); return
+        }
         if phase == .decoding || (phase == .recording && recording?.isEmpty == false) {
             audio.stop()
             if phase == .recording { endRecording("microphone disconnected") }
@@ -16009,9 +16080,16 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func connect(_ audio: ReviewAudio) {
         releaseStandby()
         self.audio = audio
+        speakReply = false
         phonePresentation = audio.phoneSession != nil
         if phonePresentation { dismissMediaPanel(); caption.orderOut(nil) }
         audio.failed = { [weak self] message in self?.voiceFailed(message) }
+        audio.playbackStarted = { [weak self] in guard let self, !self.heldReply else { return }; self.state(.speaking, "Speaking") }
+        if audio.playbackOnly {
+            audio.prepareVoice(effectiveSpeechVoice(selected))
+            updateComposerActions()
+            return
+        }
         ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): active microphone; headphones=\(audio.headphoneOutput)")
         audio.recordConversation(ConversationRecording(root: recordingsURL, chat: selected))
         transcription.warm()
@@ -16021,7 +16099,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         state(.listening, "Listening")
     }
     func receive(_ event: ReviewAudio.Event) {
-        guard pauseID == nil, audio != nil, !micMuted, !playbackPaused else { return }
+        guard pauseID == nil, audio != nil, audio?.playbackOnly != true, !micMuted, !playbackPaused else { return }
         switch event {
         case .candidate where phase == .speaking && reading && !heldReply:
             audio?.anticipateSpeech()
@@ -16260,11 +16338,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         window.contentView?.layoutSubtreeIfNeeded()
         turns.scrollToVisible(NSRect(x: 0, y: max(0, turns.bounds.maxY - 1), width: 1, height: 1))
     }
-    @discardableResult func respond(_ transcript: String, ends: [(time: TimeInterval, offset: Int)] = [], phoneID: UUID? = nil, automatic: Bool = false, files: [ConversationFile] = []) -> Bool {
+    @discardableResult func respond(_ transcript: String, ends: [(time: TimeInterval, offset: Int)] = [], phoneID: UUID? = nil, automatic: Bool = false, files: [ConversationFile] = [], speakReply: Bool = false) -> Bool {
         suggestion = nil; suggestionTurn = nil
         guard let instructions, !instructions.isEmpty else { stop("The conversation prompt is missing. Reinstall Hey Boss."); return false }
         if heldReply { interruptPlayback(); heldReply = false }
+        if audio?.playbackOnly == true { self.speakReply = false }
         if !stream.isEmpty { finishMessage(stream) }
+        self.speakReply = speakReply && !automatic
         if directory == nil, process != nil, !turnDone { discardingReply = true }
         playedPassages.removeAll(); playingPassage = ""; playingThrough = 0
         turnDone = false; lastMessage = nil; turnAccepted = false
@@ -16373,7 +16453,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     // Wait for a paragraph boundary when the opening contains Markdown.
     private static let paragraphBreak = try! NSRegularExpression(pattern: #"\r?\n[ \t]*\r?\n"#)
     private func publish(final: Bool) {
-        if !final, messageLabel != nil, audio == nil || (reading && !speech.isEmpty) {
+        if !final, messageLabel != nil, !narratesReply || (reading && !speech.isEmpty) {
             let delay = lastTextUpdate + 0.1 - ProcessInfo.processInfo.systemUptime
             if delay > 0 {
                 if textFlush == nil {
@@ -16387,7 +16467,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         textFlush?.invalidate(); textFlush = nil
         let text: String
-        if final || audio == nil {
+        if final || !narratesReply {
             text = stream
         } else {
             let source = slideTranscript(stream)
@@ -16451,7 +16531,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         if let (field, range) = lit, field === label { highlight(label, range) }
         let firstNewPassage = speech.count
-        if audio != nil {
+        if narratesReply {
             var runs = Self.repeatedDigit.matches(in: rendered.string, range: NSRange(location: offset, length: visible.length - offset)).makeIterator()
             var run = runs.next()?.range
             var checkedThrough = offset
@@ -16557,7 +16637,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             speech.removeFirst()
             for cue in part.cues { self.applySlideCue(cue.value) }
         }
-        if let audio, !speech.isEmpty {
+        if let audio, narratesReply, !speech.isEmpty {
             let part = speech.removeFirst()
             let generation = playbackGeneration
             var nextCue = 0
@@ -16583,7 +16663,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 self.highlight(part.label, nil); self.reading = false; self.playNext()
             })
         } else if turnDone && !heldReply {
-            state(audio == nil ? .idle : .listening, audio != nil ? "Listening" : "Voice off")
+            let listening = audio != nil && audio?.playbackOnly != true
+            state(listening ? .listening : .idle, listening ? "Listening" : "Voice off")
         } else if phase == .speaking { state(.thinking, "Waiting for reply…") }
     }
     private func sendWorkspace(_ payload: String, in folder: URL) {
@@ -16598,7 +16679,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
             let notice = "Couldn’t start Codex: " + error.localizedDescription
             append(notice, from: "Conversation"); save()
-            state(audio == nil ? .idle : .listening, notice)
+            state(audio == nil || audio?.playbackOnly == true ? .idle : .listening, notice)
         }
     }
     func startCodex(_ folder: URL) throws {
@@ -17002,7 +17083,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let description = (item["description"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             append(description.isEmpty ? "Delegation result" : description, from: "Delegate", capture: Capture(source: item["provider"] as? String ?? "Agent", text: item["aggregatedOutput"] as? String ?? text))
             messages[messages.count - 1].interruptedAfter = interruptedAfter; interruptedAfter = nil
-            if starting { activeTurn = UUID() }
+            if starting { activeTurn = UUID(); speakReply = false }
             turnDone = false; lastMessage = nil; turnAccepted = true
             save(); state(.thinking, "Thinking…")
         case "ChatFiles":
@@ -17046,9 +17127,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             turnAccepted = thread != nil && data["accepted"] as? Bool == true
             updateComposerActions(); save(unfinishedWorkspace: turnAccepted)
         case "TextDelta":
-            if let delta = data["text"] as? String { stream += delta; if audio == nil || messageLabel == nil || delta.rangeOfCharacter(from: .newlines) != nil { publish(final: false) } }
+            if let delta = data["text"] as? String { stream += delta; if !narratesReply || messageLabel == nil || delta.rangeOfCharacter(from: .newlines) != nil { publish(final: false) } }
         case "Speak":
-            guard let audio, !audio.stopped, audio.canHearProgress, answering, !turnDone,
+            guard let audio, narratesReply, !audio.stopped, audio.canHearProgress, answering, !turnDone,
                   approvalSheet == nil, pauseID == nil, !playbackPaused, !micMuted, !heldReply,
                   let text = data["text"] as? String else { return }
             let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -17250,7 +17331,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         interruptPlayback()
         cancelTurn(failure: message)
-        state(audio == nil ? .idle : .listening, message)
+        state(audio == nil || audio?.playbackOnly == true ? .idle : .listening, message)
     }
     private func cancelTurn(failure: String? = nil, preserveDelegates: Bool = false) {
         generatedFiles.removeAll()
@@ -17335,6 +17416,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         heldReply = false; discardPendingSpeech()
         cancelTurn()
         audio?.stop(); audio = nil
+        speakReply = false; spokenQueue.removeAll()
         state(.idle, message)
     }
     private func chatURL(_ id: UUID) -> URL { saveURL.deletingLastPathComponent().appendingPathComponent(id.uuidString + ".json") }

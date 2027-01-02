@@ -106,10 +106,12 @@ footer:has(#draft:focus-visible) { box-shadow: 0 0 0 1px color-mix(in srgb, var(
 body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])[data-idle] { display: none }
 .controls button, .bar button, #pairForm button, #approval button, #earlier, #latest, #more { min-height: 44px }
 .controls .button { padding-inline: 9px }
-#talk { padding: 0; color: var(--accent); background: transparent; border-radius: 8px; margin-right: auto }
+#talk { padding: 0; color: var(--accent); background: transparent; border-radius: 8px }
 #composer #talk { width: auto; min-width: 44px }
 #mute[data-active] { color: var(--danger); background: var(--hover) }
 #talk span { position: relative; display: flex; align-items: center; justify-content: center; min-width: 36px; height: 36px; padding: 0 6px; border-radius: 8px }
+#speakReplies { margin-right: auto }
+#speakReplies[aria-pressed=true] { color: var(--accent); background: var(--hover) }
 #voice-label { font-size: 12px; font-weight: 600 }
 #voice-label:empty { display: none }
 /* Hey Dictation: Overlay.showConversation/update and TalkCore.Waveform. */
@@ -142,7 +144,7 @@ body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])
 @keyframes dictation-breathe { from { opacity: .55 } to { opacity: 1 } }
 @keyframes dictation-spin { to { transform: rotate(360deg) } }
 .controls:has(#talk[data-phase=disconnected]) :is(#mute, #pause, #interrupt) { display: none }
-.controls:has(#statusBadge[data-alert]) #talk { margin-right: 0 }
+.controls:has(#statusBadge[data-alert]) #speakReplies { margin-right: 0 }
 #statusBadge[data-alert] { margin-right: auto }
 #notice, #caption { margin: 5px 0; max-height: 17dvh; overflow: auto; font-size: 14px }
 #caption b { color: var(--text) }
