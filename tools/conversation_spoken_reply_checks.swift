@@ -25,11 +25,15 @@ func audit() {
         let wire = Pipe(); chat.process = Process(); chat.writer = wire.fileHandleForWriting
         precondition(!chat.speakReplies && chat.audio == nil)
         chat.append("An old answer must stay silent.", from:"Hey Boss")
-        let start = try call("start", ["chat":target,"session":session,"playbackOnly":true])
+        let start = try call("start", ["chat":target,"session":session,"playbackOnly":true,"keepRecording":true])
         precondition(start["playbackOnly"] as? Bool == true)
         precondition(chat.audio?.playbackOnly == true && chat.standby == nil && !chat.audio!.engine.isRunning)
         precondition(try! state()["passage"] as? String == "")
         precondition(chat.voiceStatus["microphone"] as? Bool == false && chat.phase == .idle)
+        let retained = chat.audio!
+        retained.auditPhoneAway(121)
+        precondition(chat.audio === retained && !retained.stopped && (try! state()["mine"] as? Bool) == true)
+        precondition(!chat.endVoice.isHidden && !chat.speakRepliesButton.isEnabled && chat.muteMic.isHidden)
         precondition((try? call("exchange", ["chat":target,"session":session,"pcm":"AAA="])) == nil)
         chat.receive(.began)
         precondition(chat.phase == .idle && chat.recording == nil)
@@ -44,8 +48,26 @@ func audit() {
         for _ in 0..<3 { _ = try call("send", payload) }
         precondition(chat.conversationHistory.count == count && (try! state()["passage"] as! String) == passage)
         precondition(chat.voiceStatus["microphone"] as? Bool == false)
-        _ = try call("stop", ["chat":target,"session":session])
-        precondition(chat.audio == nil && chat.phase == .thinking && chat.process != nil)
+        retained.auditPhoneAway(121)
+        precondition(!chat.endVoice.isHidden && chat.endVoice.isEnabled && !chat.caption.isVisible)
+        let size = chat.window.contentView!.frame.size
+        for width in [640, 410] {
+            chat.window.setContentSize(NSSize(width: width, height: 600))
+            chat.window.contentView!.layoutSubtreeIfNeeded()
+            let visible = [chat.meter, chat.speakRepliesButton, chat.pauseReply, chat.stopReply, chat.endVoice, chat.send].filter { !$0.isHidden }
+            let bounds = visible.map { $0.convert($0.bounds, to: chat.window.contentView) }
+            for (index, rect) in bounds.enumerated() {
+                precondition(chat.window.contentView!.bounds.contains(rect), "Clipped phone playback control")
+                for other in bounds.dropFirst(index + 1) { precondition(!rect.intersects(other), "Overlapping phone playback controls") }
+            }
+        }
+        chat.window.setContentSize(size)
+        let process = chat.process, writer = chat.writer, turn = try state()["turn"] as? String
+        precondition(process != nil && writer != nil && turn != nil)
+        chat.endVoice.performClick(nil)
+        precondition(chat.audio == nil && retained.stopped && chat.phase == .thinking && chat.process === process && chat.writer === writer)
+        precondition(chat.endVoice.isHidden && chat.speakRepliesButton.isEnabled && (try! state()["mine"] as? Bool) == false)
+        precondition((try! state()["turn"] as? String) == turn && chat.voiceStatus["microphone"] as? Bool == false)
         chat.event(["TurnCompleted":["status":"Completed","output":"Here is the new answer. More detail follows."]])
         precondition(chat.phase == .idle && chat.conversationHistory.last?["content"] == "Here is the new answer. More detail follows.")
         session = UUID().uuidString
@@ -81,6 +103,7 @@ func audit() {
         chat.input.stringValue = "Desktop typed request"; chat.sendTyped()
         accept()
         precondition(chat.audio?.playbackOnly == true && chat.voiceStatus["microphone"] as? Bool == false)
+        precondition(chat.endVoice.isHidden && chat.speakRepliesButton.isEnabled)
         chat.event(["TextDelta":["text":"A fresh desktop reply. More detail follows.\n\n"]])
         precondition(!(try! state()["passage"] as! String).isEmpty)
         chat.toggleSpeakReplies()
@@ -103,6 +126,12 @@ func audit() {
         }
         while !captured { RunLoop.main.run(until: Date(timeIntervalSinceNow:0.03)) }
         chat.window.orderOut(nil)
-        print("PASS spoken replies: default off, no microphone/detector, opt-in typed replies, retry receipts, no history replay, mid-turn enable, stop preserves text, queued session ownership, desktop toggle")
+        let headset = ReviewAudio(); chat.audio = headset
+        let headsetWire = Pipe(); chat.process = Process(); chat.writer = headsetWire.fileHandleForWriting
+        chat.state(.thinking, "Thinking…")
+        precondition(!chat.endVoice.isHidden)
+        chat.endVoice.performClick(nil)
+        precondition(headset.stopped && chat.audio == nil && chat.phase == .idle && chat.process == nil)
+        print("PASS spoken replies: default off, no microphone/detector, opt-in typed replies, retry receipts, no history replay, mid-turn enable, desktop end releases retained phone playback and preserves text, queued session ownership, desktop toggle, headset end")
     } catch { preconditionFailure(error.localizedDescription) }
 }

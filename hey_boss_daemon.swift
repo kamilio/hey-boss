@@ -15986,7 +15986,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         speakRepliesButton.setAccessibilityValue(speakReplies ? "On" : "Off")
         speakRepliesButton.isEnabled = audio == nil || (audio?.playbackOnly == true && audio?.phoneSession == nil)
         meter.isEnabled = pauseID == nil && (phase == .idle || phase == .starting || phase == .recording)
-        endVoice.isHidden = pauseID != nil || audio?.playbackOnly == true || (audio == nil && phase != .starting)
+        endVoice.isHidden = pauseID != nil || (audio?.playbackOnly == true && audio?.phoneSession == nil) || (audio == nil && phase != .starting)
         muteMic.isHidden = pauseID != nil || audio == nil || audio?.playbackOnly == true || audio?.stopped == true || phase == .starting
         let action = canPauseListening ? (micMuted ? "Resume listening" : "Pause listening") : (micMuted ? "Unmute microphone" : "Mute microphone")
         let symbol = micMuted ? "mic.slash.fill" : "mic.slash"
@@ -16045,7 +16045,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         setPlaybackPaused(!playbackPaused)
     }
     private var canResumeHeldReply: Bool { heldReply && phase == .listening && pauseID == nil && approvalSheet == nil && audio?.stopped == false }
-    @objc private func stopVoice() { stop("Voice off") }
+    @objc private func stopVoice() {
+        if audio?.playbackOnly == true { stopSpokenReplies() } else { stop("Voice off") }
+    }
     @objc func toggleSpeakReplies() {
         guard audio == nil || (audio?.playbackOnly == true && audio?.phoneSession == nil) else { return }
         speakReplies.toggle()
