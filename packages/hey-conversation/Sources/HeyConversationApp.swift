@@ -222,7 +222,7 @@ struct ConversationView: View {
         .onChange(of: readingRequest, initial: true) { _, id in
             guard let id else { return }
             store.showSettings = false; store.showChats = false; composerFocused = false
-            ReadAloudRequests.shared.start(id: id, audioBusy: voiceActive || store.replyOn || store.replyStarting)
+            ReadAloudRequests.shared.start(id: id, audioBusy: voiceActive || store.replyOn || store.replyStarting || store.audioPlaying)
         }
         .onOpenURL { openConversationURL($0) }
         .onContinueUserActivity(ConversationLink.activityType) { activity in
