@@ -1,7 +1,7 @@
 #!/bin/bash
 # Exercises the native window with two synthetic microphone turns and real proxy inference.
 set -eu
-root=$(mktemp -d "$PWD/.conversation-test.XXXXXX")
+root=$(mktemp -d "$PWD/.ct.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 export HEY_PRONOUNCE_TEST_HOME="$root"
 HEY_BOSS_AUDIT_MESSAGE_STATES="$root/message-states" "$2"
