@@ -260,6 +260,7 @@ async function handler(req,res) {
       return reply(state);
     }
     case 'upload': {
+      if(Buffer.byteLength(bytes)>8*1024*1024-1024)return json({},413);
       const file=p.file, data=Buffer.from(p.data||'', 'base64'), key=p.chat+'/'+file?.id;
       uploadRequests.push({chat:p.chat,id:file?.id});
       if(!file||!file.size||file.size>5*1024*1024||file.size!==data.length)return json({status:'error',error:'Invalid attachment.'});

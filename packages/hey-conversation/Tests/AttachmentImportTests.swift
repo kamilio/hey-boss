@@ -171,7 +171,7 @@ final class AttachmentImportTests: XCTestCase {
         defer { store.transport?.close() }
         XCTAssertTrue(store.connected, store.notice)
         let chat = try XCTUnwrap(store.saved.chat)
-        let bytes = Data(repeating: 65, count: 5 * 1024 * 1024)
+        let bytes = Data(repeating: 255, count: 5 * 1024 * 1024)
         try await store.importAttachment(bytes, name: "large.txt", type: "text/plain", chat: chat, origin: store.saved.origin)
         let file = try XCTUnwrap(store.draftAttachments.first)
         await store.send()

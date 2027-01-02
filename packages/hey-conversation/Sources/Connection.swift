@@ -370,7 +370,7 @@ final class Transport {
         guard !closed else { throw CancellationError() }
         var fields = fields
         if fields["action"] as? String == "state" { fields["format"] = "markdown" }
-        let body = try JSONSerialization.data(withJSONObject: fields)
+        let body = try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
         let response: (Int, Data)
         while connection.remote != nil, connection.localOrigin != nil, Date().timeIntervalSince(checked) > 5 {
             guard !closed else { throw CancellationError() }
