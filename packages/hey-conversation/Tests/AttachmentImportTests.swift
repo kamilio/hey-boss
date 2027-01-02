@@ -139,6 +139,9 @@ final class AttachmentImportTests: XCTestCase {
         let url = try conversationPendingAttachmentURL(file, chat: chat)
         _ = try await fixture(["loseUploadReply": true])
         await store.send()
+        let lossDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while store.connected, ContinuousClock.now < lossDeadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(store.connected)
         let pending = try XCTUnwrap(store.saved.outbox.first)
         XCTAssertEqual(pending.files, [file])
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
@@ -177,6 +180,8 @@ final class AttachmentImportTests: XCTestCase {
         try await store.importAttachment(bytes, name: "large.txt", type: "text/plain", chat: chat, origin: store.saved.origin)
         let file = try XCTUnwrap(store.draftAttachments.first)
         await store.send()
+        let sendDeadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while !store.saved.outbox.isEmpty, ContinuousClock.now < sendDeadline { try await Task.sleep(for: .milliseconds(20)) }
         await store.refresh()
         XCTAssertTrue(store.saved.outbox.isEmpty, store.notice)
         XCTAssertEqual(store.transport?.route, "Private tunnel")

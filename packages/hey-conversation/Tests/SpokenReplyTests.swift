@@ -61,6 +61,9 @@ final class SpokenReplyTests: XCTestCase {
         if !store.speakReplies { store.toggleSpeakReplies() }
         store.draft = "A new typed question"
         await store.send()
+        let sendDeadline1 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !store.saved.outbox.isEmpty, ContinuousClock.now < sendDeadline1 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.saved.outbox.isEmpty, store.notice)
         XCTAssertTrue(store.replyOn, store.notice)
         XCTAssertFalse(store.voiceOn); XCTAssertFalse(store.voiceStarting)
         var status = try await fixture()
@@ -84,6 +87,9 @@ final class SpokenReplyTests: XCTestCase {
         if store.speakReplies { store.toggleSpeakReplies() }
         store.draft = "Keep this reply silent"
         await store.send()
+        let sendDeadline2 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !store.saved.outbox.isEmpty, ContinuousClock.now < sendDeadline2 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.saved.outbox.isEmpty, store.notice)
         status = try await fixture()
         XCTAssertEqual((status["spokenSends"] as? [[String: Any]])?.last?["speakReply"] as? Bool, false)
         store.toggleSpeakReplies()
@@ -93,11 +99,17 @@ final class SpokenReplyTests: XCTestCase {
         store.snapshot?.supportsSpokenReplies = nil
         store.draft = "An older Mac must still receive typed text"
         await store.send()
+        let sendDeadline3 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !store.saved.outbox.isEmpty, ContinuousClock.now < sendDeadline3 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.saved.outbox.isEmpty, store.notice)
         status = try await fixture()
         XCTAssertEqual((status["startRequests"] as? [Any])?.count, 1, "Never let an old server interpret playback-only startup as live voice.")
         store.snapshot?.supportsSpokenReplies = true
         store.draft = "Read this new reply"
         await store.send()
+        let sendDeadline4 = ContinuousClock.now.advanced(by: .seconds(10))
+        while !store.saved.outbox.isEmpty, ContinuousClock.now < sendDeadline4 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.saved.outbox.isEmpty, store.notice)
         status = try await fixture()
         XCTAssertNotEqual(status["session"] as? String, first)
         XCTAssertEqual((status["startRequests"] as? [Any])?.count, 2)

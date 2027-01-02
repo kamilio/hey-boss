@@ -343,7 +343,7 @@ final class ConversationStore {
     }
 
     private func pair(_ text: String) async {
-        guard !busy, !voiceOn, !voiceStarting else { return }
+        guard !busy, !voiceOn, !voiceStarting, !replyOn, !replyStarting else { return }
         busy = true; notice = ""
         defer { busy = false }
         let currentSelection = selection
@@ -371,7 +371,7 @@ final class ConversationStore {
 
     func savePairing(_ connection: Connection) throws {
         let sameMac = transport?.connection.storageID == connection.storageID || saved.origin == connection.storageID
-        guard sameMac || (saved.outbox.isEmpty && !saved.drafts.values.contains(where: { !$0.isEmpty })) else {
+        guard sameMac || (saved.outbox.isEmpty && !saved.drafts.values.contains(where: { !$0.isEmpty }) && (saved.draftFiles?.values.allSatisfy { $0.isEmpty } ?? true)) else {
             throw ConversationError("Send or remove your saved messages before connecting to a different Mac.")
         }
         // Keep any legacy cache migration durable before replacing the credential.
@@ -385,7 +385,7 @@ final class ConversationStore {
         connected = false; snapshot = nil; before = nil; renderedBefore = nil
     }
     func replacePairingIdentity() {
-        guard !busy, !voiceOn, !voiceStarting else { return }
+        guard !busy, !voiceOn, !voiceStarting, !replyOn, !replyStarting else { return }
         do {
             try Connection.replaceIdentity()
             pairingCommand = try Connection.pairingCommand()
@@ -626,7 +626,10 @@ final class ConversationStore {
             if speakReplies, !voiceOn, !voiceStarting { spokenMessages.insert(item.id) }
             if snapshot?.chat == chat { consumedSuggestion = snapshot?.suggestion?.id }
             notice = ""
-            Task { await flush(); await refresh() }
+            if requestedText != nil {
+                await sending?.value
+                await flush(); await refresh()
+            } else { Task { await flush(); await refresh() } }
         }
         catch { notice = "Could not save your message. It is still in the composer." }
     }
