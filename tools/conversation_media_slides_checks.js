@@ -269,6 +269,12 @@ const server=http.createServer((req,res)=>{
           await upper.decode();
         },encode({markdown:'![Upper](tall)\n\n![Target](tall)',assets:{tall:'data:image/svg+xml;base64,'+Buffer.from(tall).toString('base64')}}));
         await checkCueVisible(page,'highlight');
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'deferred-images'},{slides}),encode({
+          markdown:'# Intro\n\n---\n\n![Tall](tall)',assets:{tall:'data:image/svg+xml;base64,'+Buffer.from(tall).toString('base64')}
+        }));
+        assert.equal(await page.locator('.slide-page img').getAttribute('src'),null,'Unvisited pages defer image loading');
+        await page.evaluate(()=>media.cue({index:2,highlightBox:{ref:'s2-e1',x:.2,y:.1,w:.3,h:.2}}));
+        await checkBox(page,'.slide-page img',{x:.2,y:.1,w:.3,h:.2});
         // Cues received before the deck data must retain their target slide and region.
         await page.evaluate(async slides=>{
           await media.show({kind:'Slides',id:'pending'});
@@ -352,6 +358,18 @@ const server=http.createServer((req,res)=>{
         await page.evaluate(()=>media.cue({clear:true}));
         assert.equal(await page.locator('.media-cue').count(),0);
         await page.setViewportSize({width:390,height:844});
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'lazy-circuits'},{slides}),encode({
+          markdown:'![A](rc)\n\n---\n\n![B](rc)',assets:{rc:'data:application/x-falstad;base64,'+Buffer.from(circuit).toString('base64')}
+        }));
+        assert.equal(await page.locator('.slide-circuit svg[role=img]').count(),1,'Hidden circuits wait for first visit');
+        const firstCircuit=page.locator('.slide-circuit').first();
+        await firstCircuit.getByRole('button',{name:'Pause',exact:true}).click();
+        await page.evaluate(()=>media.cue({index:2,pointBox:{ref:'s2-e1',component:1}}));
+        assert.equal(await page.locator('.slide-circuit svg[role=img]').count(),2);
+        assert.equal(await page.locator('[data-circuit-mark=point]').count(),1);
+        await page.evaluate(()=>media.cue({index:1}));
+        await firstCircuit.getByRole('button',{name:'Play',exact:true}).waitFor();
+        assert.equal(await page.locator('[data-circuit-mark]').count(),0);
         await page.evaluate(slides=>media.show({kind:'Slides',id:'two-circuits'},{slides}),encode({
           markdown:'# Two live circuits\n\n![A](rc)\n\n![B](rc)',assets:{rc:'data:application/x-falstad;base64,'+Buffer.from(circuit).toString('base64')}
         }));
@@ -390,6 +408,7 @@ const server=http.createServer((req,res)=>{
         },{near,far});
         await checkCueVisible(page,'point');
         await page.evaluate(({near,far})=>media.cue({clear:true,highlight:'near',highlightBox:near,point:'far',pointBox:far}),{near,far});
+        const pointOverlay=await page.locator('.media-point').elementHandle();
         const manuallyPanned=await page.locator('#presentationStage').evaluate(stage=>{
           stage.scrollLeft=100;stage.scrollTop=180;return {x:stage.scrollLeft,y:stage.scrollTop};
         });
@@ -404,6 +423,7 @@ const server=http.createServer((req,res)=>{
         const nextPoint={...far,x:.72,y:.72};
         await page.evaluate(box=>media.cue({point:'next',pointBox:box}),nextPoint);
         await checkCueVisible(page,'point');
+        assert(await pointOverlay.evaluate(el=>el===document.querySelector('.media-point')),'Moving a point reuses the overlay');
         assert.deepEqual(await page.locator('#presentationImage').evaluate(image=>({width:image.width,height:image.height})),zoomed,'New cues must retain current zoom');
         await page.evaluate(box=>media.cue({clear:true,highlight:'back',highlightBox:box}),near);
         await checkCueVisible(page,'highlight');

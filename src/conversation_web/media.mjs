@@ -1,7 +1,11 @@
 import {Marked} from 'marked';
 
 const escapeHTML=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const decode=value=>new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(value),c=>c.charCodeAt(0)));
+function decode(value) {
+  const data=atob(value),bytes=new Uint8Array(data.length);
+  for(let i=0;i<data.length;i++)bytes[i]=data.charCodeAt(i);
+  return new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+}
 
 // Reveal Markdown separators and notes, without a presentation runtime. Fenced examples
 // retain their separators and Notes: lines as ordinary code.
@@ -9,7 +13,8 @@ function slideSources(markdown) {
   const slides=[];
   let body=[],notes=[],inNotes=false,fence;
   function finish() {
-    if(body.join('\n').trim() || notes.join('\n').trim())slides.push({body:body.join('\n'),notes:notes.join('\n')});
+    const slide={body:body.join('\n'),notes:notes.join('\n')};
+    if(slide.body.trim() || slide.notes.trim())slides.push(slide);
     body=[];notes=[];inNotes=false;
   }
   for(const line of markdown.replace(/\r\n?/g,'\n').split('\n')) {
@@ -58,7 +63,8 @@ window.HeyBossMedia = {
         const viewport=deck.viewport;
         const button=get('presentationFit');
         button.hidden=false;
-        button.textContent=fit?'Read':'Show all';
+        const label=fit?'Read':'Show all';
+        if(button.textContent!==label)button.textContent=label;
         button.ariaLabel=fit?'Read slide':'Show whole slide';
         viewport.classList.toggle('reading',!fit);
         const content=deck.pages[deck.index-1]?.firstElementChild;
@@ -185,11 +191,12 @@ window.HeyBossMedia = {
     function panCues() {
       // onload must establish the reading origin before a cue consumes its pending pan.
       const scroller=deck?.viewport || stage;
-      if(!pendingPan.length || circuit || !active || !scroller.clientWidth || !scroller.clientHeight)return;
+      if(!pendingPan.length || circuit || !active)return;
       if(deck?fit:!get('presentationLoading').hidden || !image.complete || !image.naturalWidth)return;
+      if(!scroller.clientWidth || !scroller.clientHeight)return;
       const targets=boxes.filter(({name,element})=>pendingPan.includes(name) && !element.hidden);
       if(deck)for(const name of pendingPan) {
-        const element=deck.host.querySelector('.slide-'+name);
+        const element=deck.pages[deck.index-1].querySelector('.slide-'+name);
         if(element)targets.push({element,name});
       }
       if(!targets.length)return;
@@ -208,17 +215,18 @@ window.HeyBossMedia = {
       if(top<y+24 || bottom>y+scroller.clientHeight-24)scroller.scrollTop+=(top+bottom)/2-y-scroller.clientHeight/2;
     }
     function renderCues() {
-      for(const element of root.querySelectorAll('.slide-highlight,.slide-point'))element.classList.remove('slide-highlight','slide-point');
-      for(const {element} of boxes)element.remove();boxes=[];
+      const page=deck?.pages[deck.index-1];
+      for(const element of page?.querySelectorAll('.slide-highlight,.slide-point') || [])element.classList.remove('slide-highlight','slide-point');
+      const previous=boxes;boxes=[];
       const marks=new Map();
       if(circuit)marks.set(circuit,{highlight:null,point:null});
-      for(const preview of deck?.circuits || [])marks.set(preview.instance,{highlight:null,point:null});
+      for(const preview of deck?.circuits.get(deck.index) || [])marks.set(preview.instance,{highlight:null,point:null});
       for(const name of ['highlight','point']) {
         const box=cues[name+'Box'],ref=box?.ref || cues[name];
         const block=deck?deck.refs.get(ref):ref==='s1-e1'?(circuit?get('presentationCircuit'):image):null;
         if(!block || (deck && block.closest('.slide-page')!==deck.pages[deck.index-1]))continue;
         if(box && Number.isInteger(box.component)) {
-          const instance=deck?deck.circuits.find(preview=>block.contains(preview.element))?.instance:circuit;
+          const instance=deck?deck.circuits.get(deck.index)?.find(preview=>block.contains(preview.element))?.instance:circuit;
           if(instance)marks.get(instance)[name]=box.component;
           continue;
         }
@@ -226,9 +234,12 @@ window.HeyBossMedia = {
         const target=block.tagName==='IMG'?block:block.querySelector('img') || (!deck && circuit && !box?block:null);
         if(!target)continue;
         if(box && !['x','y','w','h'].every(key=>Number.isFinite(box[key])))continue;
+        const existing=previous.find(item=>item.name===name && item.target===target);
+        if(existing){existing.box=box;boxes.push(existing);continue;}
         const element=document.createElement('span');element.className='media-cue media-'+name;element.setAttribute('aria-hidden','true');
         (deck || circuit?block:get('presentationPaper')).append(element);boxes.push({name,element,target,box});
       }
+      for(const item of previous)if(!boxes.includes(item))item.element.remove();
       for(const [instance,mark] of marks)instance.mark(mark);
       layoutCues();panCues();
     }
@@ -237,12 +248,24 @@ window.HeyBossMedia = {
     }
     function navigate(index,manual=false) {
       if(!deck || !Number.isInteger(index) || index<1 || index>deck.pages.length || index===deck.index)return;
-      clearCues();deck.index=index;fit=true;
+      clearCues();
+      if(deck.index){
+        for(const preview of deck.circuits.get(deck.index) || [])preview.instance.setActive(false);
+        const previous=deck.pages[deck.index-1];
+        observer.unobserve(previous.firstElementChild);previous.hidden=true;
+      }
+      deck.index=index;fit=true;
       deck.viewport.scrollTop=deck.viewport.scrollLeft=0;
-      deck.pages.forEach((page,i)=>page.hidden=i!==index-1);
+      const page=deck.pages[index-1];
+      page.hidden=false;
+      for(const image of page.querySelectorAll('img[data-image]')){
+        image.src=deck.images[image.dataset.image];
+        delete image.dataset.image;
+      }
+      observer.observe(page.firstElementChild);
       deck.previous.disabled=index===1;deck.next.disabled=index===deck.pages.length;
       deck.position.textContent=`${index} / ${deck.pages.length}`;
-      for(const preview of deck.circuits)preview.instance.setActive(active && preview.index===index);
+      deck.activateCircuits?.();
       layout();
       if(manual)window.dispatchEvent(new CustomEvent('slidechange',{detail:{index}}));
     }
@@ -251,15 +274,18 @@ window.HeyBossMedia = {
       const next=index??(ref?Number(ref.match(/^s(\d+)/)?.[1]):deck?.index);
       navigate(next);
       const previous={...cues};
+      let changed=false;
       if(reset)cues={};
       cues.index=next;
       for(const [name,value,box] of [['highlight',highlight,highlightBox],['point',point,pointBox]]) {
         if(value!==undefined || box!==undefined){cues[name]=value;cues[name+'Box']=box;}
         const before=previous[name+'Box'],after=cues[name+'Box'];
         if(previous[name]!==cues[name] || ['ref','x','y','w','h','component'].some(key=>before?.[key]!==after?.[key])) {
+          changed=true;
           if(!pendingPan.includes(name))pendingPan.push(name);
         }
       }
+      if(!changed){panCues();return;}
       pendingPan=pendingPan.filter(name=>cues[name] || cues[name+'Box']);
       renderCues();
     }
@@ -275,7 +301,7 @@ window.HeyBossMedia = {
       if(typeof payload.markdown!=='string')throw Error('Slides need Markdown');
       const sources=slideSources(payload.markdown);
       if(!sources.length)throw Error('Slide deck is empty');
-      const assets=payload.assets || {}, embeds=[];
+      const assets=payload.assets || {}, embeds=[], images=[];
       const markdown=new Marked({renderer:{
         // Never put author HTML, URLs, CSS or event attributes into the live document.
         html(){return '';},
@@ -289,7 +315,7 @@ window.HeyBossMedia = {
           }
           // SVG is loaded only in the browser's isolated image mode, where scripts and
           // external resources are disabled. It is never inserted as document markup.
-          if(typeof asset==='string' && /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|svg\+xml)(?:;charset=utf-8)?(?:;base64)?,/i.test(asset))return `<img src="${escapeHTML(asset)}" alt="${escapeHTML(text)}">`;
+          if(typeof asset==='string' && /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|svg\+xml)(?:;charset=utf-8)?(?:;base64)?,/i.test(asset))return `<img data-image="${images.push(asset)-1}" alt="${escapeHTML(text)}">`;
           return `<span class="slide-missing">${escapeHTML(text || 'Image unavailable')}</span>`;
         },
       }});
@@ -319,9 +345,12 @@ window.HeyBossMedia = {
         for(const element of blocks) {
           if(element.matches('hr'))continue;
           const ref=`s${i+1}-e${++count}`;element.dataset.slideRef=ref;refs.set(ref,element);
-          const copy=element.cloneNode(true);
-          for(const image of copy.querySelectorAll('img'))image.replaceWith(document.createTextNode(image.alt || 'Image'));
-          for(const circuit of copy.querySelectorAll('.slide-circuit'))circuit.replaceWith(document.createTextNode(circuit.ariaLabel));
+          let copy=element;
+          if(element.querySelector('img,.slide-circuit')){
+            copy=element.cloneNode(true);
+            for(const image of copy.querySelectorAll('img'))image.replaceWith(document.createTextNode(image.alt || 'Image'));
+            for(const circuit of copy.querySelectorAll('.slide-circuit'))circuit.replaceWith(document.createTextNode(circuit.ariaLabel));
+          }
           const text=copy.textContent.trim().replace(/\s+/g,' ');
           snapshot.push(`[${ref}] ${text}`);
         }
@@ -333,10 +362,9 @@ window.HeyBossMedia = {
         }
         snapshot.push('');canvas.append(page);pages.push(page);
       });
-      const current={host,viewport:host.querySelector(".slide-viewport"),canvas,pages,refs,circuits:[],index:0,previous:host.querySelector('button'),next:host.querySelector('button:last-child'),position:host.querySelector('[role=status]')};
+      const current={host,viewport:host.querySelector(".slide-viewport"),canvas,pages,refs,images,circuits:new Map(),index:0,previous:host.querySelector('button'),next:host.querySelector('button:last-child'),position:host.querySelector('[role=status]')};
       deck=current;source=encoded;image.hidden=true;get('presentationPaper').hidden=true;
       stage.classList.add('has-slides');stage.ariaLabel='Slides';stage.append(host);
-      for(const page of pages)observer.observe(page.firstElementChild);
       for(const image of host.querySelectorAll('img'))image.onload=image.onerror=()=>{
         if(deck===current && current.pages[current.index-1]?.contains(image)){layout();panCues();}
       };
@@ -345,7 +373,7 @@ window.HeyBossMedia = {
       navigate(pending.index);
       if(!current.index)navigate(1);
       if(pending.index===current.index || pending.index==null)cues=pending;
-      renderCues();layout();
+      renderCues();
       const text=snapshot.join('\n').trim();
       current.ready=(async()=>{
         if(host.style.getPropertyValue('--slide-font').split(',').some(font=>font.trim().toLowerCase()==='gallery ink')) {
@@ -357,14 +385,22 @@ window.HeyBossMedia = {
         if(host.querySelector('.slide-circuit')) {
           await loadCircuits();
           if(deck!==current)return text;
-          pages.forEach((page,i)=>{
-            for(const element of page.querySelectorAll('.slide-circuit')) {
-              const instance=window.HeyBossCircuits.mount(element,embeds[Number(element.dataset.circuit)],drawingStyle);
-              instance.setActive(active && current.index===i+1);current.circuits.push({instance,element,index:i+1});
+          current.activateCircuits=()=>{
+            const index=current.index;
+            if(!current.circuits.has(index)){
+              const previews=[];
+              current.circuits.set(index,previews);
+              for(const element of pages[index-1].querySelectorAll('.slide-circuit')){
+                const instance=window.HeyBossCircuits.mount(element,embeds[Number(element.dataset.circuit)],drawingStyle);
+                previews.push({instance,element});
+              }
             }
-          });
+            for(const preview of current.circuits.get(index))preview.instance.setActive(active);
+          };
+          current.activateCircuits();
           renderCues();layout();
         }
+        current.settled=true;
         return text;
       })();
       return current.ready;
@@ -372,8 +408,12 @@ window.HeyBossMedia = {
     function clear(keepCues=false) {
       if(!keepCues){cues={};pendingPan=[];}
       for(const {element} of boxes)element.remove();boxes=[];
-      for(const preview of deck?.circuits || [])preview.instance.dispose();
-      for(const page of deck?.pages || [])observer.unobserve(page.firstElementChild);
+      if(deck)for(const previews of deck.circuits.values())for(const preview of previews)preview.instance.dispose();
+      if(deck?.index)observer.unobserve(deck.pages[deck.index-1].firstElementChild);
+      // A pending font or script load can outlive the deck.
+      if(deck && !deck.settled){
+        deck.canvas.replaceChildren();deck.pages.length=deck.images.length=0;deck.refs.clear();
+      }
       deck?.host.remove();deck=null;stage.classList.remove('has-slides');stage.ariaLabel='Diagram';
       circuit?.dispose();circuit=null;source=null;dimensions=null;get('presentationCircuit')?.remove();
       image.removeAttribute('src');image.hidden=false;image.style.width=image.style.height='';
@@ -439,7 +479,7 @@ window.HeyBossMedia = {
       cue,
       get slideCount() {return deck?.pages.length || 0;},
       failed,
-      setActive(value) {active=value;circuit?.setActive(value);for(const preview of deck?.circuits || [])preview.instance.setActive(value && preview.index===deck.index);if(value){layout();panCues();}},
+      setActive(value) {active=value;circuit?.setActive(value);for(const preview of deck?.circuits.get(deck.index) || [])preview.instance.setActive(value);if(value){layout();panCues();}},
       dispose() {clear();observer.disconnect();cancelAnimationFrame(layoutFrame);}
     };
   }
