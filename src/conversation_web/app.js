@@ -515,8 +515,8 @@ function renderState(s,cached=false) {
   if (s.approval) text($('approval').querySelector('pre'),s.approval.text);
   if (s.messages) {
     visibleImages.disconnect();
-    $('empty').querySelector('h1').textContent = s.heading || 'Start a conversation';
-    $('empty').querySelector('p').textContent = s.hint || '';
+    text($('empty').querySelector('h1'),s.heading || 'Start a conversation');
+    text($('empty').querySelector('p'),s.hint || '');
     $('draft').placeholder = s.placeholder || 'Message Hey Boss…';
     button('earlier', s.start>0); button('latest', before!=null);
     const entering = rendered==null || previous?.chat!==s.chat;
@@ -526,9 +526,17 @@ function renderState(s,cached=false) {
     const rowFor = (key,tag) => {
       const el=old.get(key) || document.createElement(tag); el.key=key; nodes.push(el); return el;
     };
+    function byPosition(items) {
+      const positions=new Map();
+      for(const item of items){
+        if(!positions.has(item.at))positions.set(item.at,[]);
+        positions.get(item.at).push(item);
+      }
+      return positions;
+    }
+    const tools=byPosition(s.tools),visuals=byPosition(s.visuals);
     const inserts = at => {
-      const tools=s.tools.filter(t=>t.at===at);
-      for (const [i,tool] of tools.entries()) {
+      for (const [i,tool] of tools.get(at)?.entries() || []) {
         const row=rowFor('tool:'+(tool.id || at+':'+i),'details');
         row.className='tool';
         if (!row.firstChild) row.append(document.createElement('summary'),document.createElement('pre'));
@@ -536,7 +544,7 @@ function renderState(s,cached=false) {
         if(row.dataset.state!==tool.state || tool.detail!==undefined)toolDetails(row,tool,chat);
         row.dataset.state=tool.state;
       }
-      for (const visual of s.visuals.filter(v=>v.at===at)) {
+      for (const visual of visuals.get(at) || []) {
         const card=rowFor('image:'+visual.id,'figure');
         card.visual=visual;
         if(card.firstChild){if(card.loadImage)visibleImages.observe(card);continue;}
@@ -549,7 +557,7 @@ function renderState(s,cached=false) {
           if(!card.isConnected)return;
           if(r.slides!=null){
             card.slidesSource=r.slides;text(b,'Open slides');b.ariaLabel='Open slides: '+caption.textContent;
-            b.onclick=()=>{maximizeConversation();selectPresentationMedia(card);};b.disabled=false;
+            b.onclick=()=>{maximizeConversation();if(presentationMedia!==card)selectPresentationMedia(card);};b.disabled=false;
             delete card.loadImage;
             if(presentationMedia===card)void displayPresentationSlides(card);return;
           }
@@ -564,7 +572,7 @@ function renderState(s,cached=false) {
           await img.decode();if(!card.isConnected)return;
           const followImage=before==null && timeline.scrollHeight-timeline.clientHeight-timeline.scrollTop<80;
           b.replaceChildren(img); b.ariaLabel='Open image: '+caption.textContent; b.title='Expand image';
-          b.onclick=()=>{maximizeConversation();selectPresentationMedia(card);}; b.disabled=false;
+          b.onclick=()=>{maximizeConversation();if(presentationMedia!==card)selectPresentationMedia(card);}; b.disabled=false;
           delete card.loadImage;
           if(presentationMedia===card)displayPresentationImage(img);
           if(followImage)timeline.scrollTop=timeline.scrollHeight;
@@ -978,7 +986,7 @@ async function start() {
       captureActive(v);
       captureFrame(v,e.data);
       if(voice===v && !v.timer)void pump(v);
-      if (!['starting','listening','recording'].includes($('talk').dataset.phase)) return;
+      if (document.hidden || !['starting','listening','recording'].includes($('talk').dataset.phase)) return;
       const pcm = new Int16Array(e.data);
       let sum = 0;
       for (let i=0;i<pcm.length;i+=2) sum += pcm[i]*pcm[i];
@@ -1055,7 +1063,7 @@ $('unlockVoice').onpointerup=e=>{
 $('unlockVoice').onpointercancel=()=>{unlockStart=null;$('unlockVoice').value=0;};
 $('unlockVoice').onkeyup=()=>{if(Number($('unlockVoice').value)>=95)$('pocketLock').close();};
 $('pocketLock').oncancel=e=>e.preventDefault();
-let presentationChat, presentationMedia, presentationLatest, presentationWord='';
+let presentationChat, presentationMedia, presentationLatest, presentationWord={};
 let presentationSlideState, presentationSlideSerial;
 let presentationMediaVersion=0;
 const presentationView=window.HeyBossMedia.mount($('presentationMedia'), {
@@ -1138,11 +1146,12 @@ function layoutSpokenCaption() {
 }
 new ResizeObserver(()=>{layoutSpokenCaption();}).observe($('presentationContent'));
 function updatePresentation(s) {
-  if(!s || $('presentation').hidden)return;
+  if(!s)return;
   if(presentationChat!==s.chat) {
-    presentationChat=s.chat;presentationLatest=null;presentationSlideState=undefined;presentationWord='';selectPresentationMedia(null);
+    presentationChat=s.chat;presentationLatest=null;presentationSlideState=undefined;presentationWord={};selectPresentationMedia(null);
     $('liveReply').replaceChildren();delete $('liveReply').content;
   }
+  if($('presentation').hidden)return;
   const latest=$('messages').querySelector('.visual-card:last-of-type');
   if(latest?.key!==presentationLatest) {
     presentationLatest=latest?.key;selectPresentationMedia((s.mediaHidden || latest?.visual.kind==='Slides') && !s.slideState?null:latest);
@@ -1156,25 +1165,25 @@ function updatePresentation(s) {
   }
   cuePresentationSlides(s.slideState);
   const reply=$('liveReply'), pane=$('presentationReply');
-  const rows=[...$('messages').querySelectorAll('article')], last=rows.at(-1);
-  const source=last?.speaker==='You'?null:rows.findLast(row=>row.speaker==='Hey Boss' || row.speaker==='Codex');
+  let source=$('messages').querySelector('article:last-of-type');
+  if(source?.speaker==='You')source=null;
+  while(source && source.speaker!=='Hey Boss' && source.speaker!=='Codex')source=source.previousElementSibling;
   const content=source?.content || '';
   if(reply.content!==content) {
     const follow=pane.scrollHeight-pane.scrollTop-pane.clientHeight<70;
     reply.content=content;reply.replaceChildren(...(source?[...source.cloneNode(true).childNodes]:[]));
     reply.querySelector('.message-files')?.remove();
     reply.toggleAttribute('data-html',!!source?.querySelector('p, h1, h2, h3, pre, ul, ol, table'));
-    presentationWord='';if(follow)pane.scrollTop=pane.scrollHeight;
+    presentationWord={};if(follow)pane.scrollTop=pane.scrollHeight;
   }
   text($('presentationStatus'),!content && s.voice.phase==='idle'?'Start a conversation':'');
   const passage=s.passage || '', end=Math.min(passage.length,s.spoken || 0);
   // Older Macs provide only the end of the current word.
   const word=s.word || {location:end-(passage.slice(0,end).match(/\S+\s*$/u)?.[0].length || 0),length:0};
   const start=word.location, stop=s.word?start+word.length:end;
-  const key=JSON.stringify([passage,start,stop]);
   $('spokenCaption').toggleAttribute('data-reading',!!passage && stop>start && !s.paused && s.voice.phase==='speaking');
-  if(presentationWord===key)return;
-  presentationWord=key;
+  if(presentationWord.passage===passage && presentationWord.start===start && presentationWord.stop===stop)return;
+  presentationWord={passage,start,stop};
   const line=$('spokenText');line.replaceChildren();
   if(passage && start>=0 && stop>start && stop<=passage.length) {
     const mark=document.createElement('mark');mark.textContent=passage.slice(start,stop);
@@ -1186,7 +1195,11 @@ function updatePresentation(s) {
   if(offset<0 || stop<=start)return;
   const walker=document.createTreeWalker(reply,NodeFilter.SHOW_TEXT), nodes=[];
   let at=0;
-  while(walker.nextNode()) {const node=walker.currentNode;nodes.push({node,at});at+=node.length;}
+  while(at<offset+stop && walker.nextNode()) {
+    const node=walker.currentNode;
+    if(at+node.length>offset+start)nodes.push({node,at});
+    at+=node.length;
+  }
   for(const {node,at} of nodes) {
     const from=Math.max(0,offset+start-at),to=Math.min(node.length,offset+stop-at);
     if(to<=from)continue;
@@ -1310,9 +1323,9 @@ async function list(reset=false) {
   try {
   const data=await api('list',{after:reset ? null : after});
   after=data.next;
-  const container=$('list'), position=container.scrollTop;
+  const container=$('list'), position=container.children.length?container.scrollTop:0;
   const existing=new Map(Array.from(container.children,el=>[el.dataset.chat,el]));
-  const nodes=reset ? [] : Array.from(container.children);
+  const nodes=reset ? [] : Array.from(container.children),seen=new Set(nodes);
   for (const c of data.chats) {
     const b=existing.get(c.id) || document.createElement('button'); text(b,c.title); b.title=c.title; b.dataset.chat=c.id;
     b.removeAttribute('data-active'); b.removeAttribute('aria-current');
@@ -1323,11 +1336,11 @@ async function list(reset=false) {
       if (c.id===chat) return;
       try{await switchConversation('open',{chat:c.id});}catch(e){notice(e);}
     };
-    if(!nodes.includes(b))nodes.push(b);
+    if(!seen.has(b)){seen.add(b);nodes.push(b);}
   }
   for(const [i,node] of nodes.entries())if(container.children[i]!==node)container.insertBefore(node,container.children[i] || null);
   while(container.children.length>nodes.length)container.lastElementChild.remove();
-  container.scrollTop=position;
+  if(position)container.scrollTop=position;
   text($('chatStatus'),$('list').children.length ? '' : 'No saved chats yet.');
   $('more').hidden=!after;
   } catch(e) {
@@ -1435,7 +1448,10 @@ async function checkRelease(force=false) {
     const installed=await workerRequest(registration.active,'release-status',3000).catch(()=>({}));
     waitingRelease=installed.revision!==latest.revision || !!registration.waiting;
     if(installed.revision!==latest.revision) {
-      await Promise.race([registration.update(),new Promise((_,reject)=>setTimeout(()=>reject(Error('App update timed out')),25000))]);
+      let timeout;
+      try {
+        await Promise.race([registration.update(),new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('App update timed out')),25000);})]);
+      } finally {clearTimeout(timeout);}
       if(registration.installing)await new Promise((resolve,reject)=>{
         const worker=registration.installing;
         const timer=setTimeout(()=>finish(Error('App download timed out')),25000);
