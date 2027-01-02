@@ -8750,6 +8750,34 @@ func auditPhoneQueue(_ path: String) throws {
     precondition(chat.conversationHistory.isEmpty)
     precondition(try! call("send", ["chat":target,"text":"Wrong chat","message":UUID().uuidString])["stale"] as? Bool == true)
     precondition(chat.conversationHistory.isEmpty)
+    for source in ["native", "send", "queue"] {
+        chat = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent("paused-" + source + "/current.json"))
+        let wire = Pipe(); chat.process = Process(); chat.writer = wire.fileHandleForWriting
+        let target = try call("state")["chat"] as! String, first = UUID().uuidString
+        _ = try call("send", ["chat":target, "message":first, "text":"A"])
+        _ = try call("send", ["chat":target, "message":UUID().uuidString, "text":"B"])
+        _ = try call("cancel", ["chat":target, "message":first])
+        if source == "native" { chat.input.stringValue = "C"; chat.sendTyped() }
+        else { _ = try call(source, ["chat":target, "message":UUID().uuidString, "text":"C"]) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        let paused = try call("state")
+        precondition(paused["queuePaused"] as? Bool == true && chat.phase == .idle && chat.process == nil,
+                     "Adding a message must not resume a stopped queue: " + source)
+        precondition((paused["queue"] as! [[String:Any]]).map { $0["text"] as! String } == ["B", "C"])
+        precondition(chat.conversationHistory.map { $0["content"]! } == ["A"])
+        let resumedWire = Pipe(); chat.process = Process(); chat.writer = resumedWire.fileHandleForWriting
+        _ = try call("resume_queue", ["chat":target])
+        precondition(chat.conversationHistory.last?["content"] == "B")
+        let turn = try call("state")["turn"] as! String
+        chat.event(["AgentAccepted":["message":turn]])
+        chat.event(["TurnCompleted":["status":"Completed", "output":"Reply to B"]])
+        let deadline = Date().addingTimeInterval(2)
+        while chat.conversationHistory.last?["content"] != "C" && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(chat.conversationHistory.filter { $0["role"] == "user" }.map { $0["content"]! } == ["A", "B", "C"])
+        precondition((try! call("state")["queue"] as! [[String:Any]]).isEmpty)
+        chat.stop("Finished")
+    }
+    print("PASS native and phone additions preserve Stop's queue pause until explicit Resume, then deliver B/C once in order")
     print("PASS default phone/desktop queues, ordered rapid sends, preserved partial replies, durable receipts, busy retries, relaunch, chat changes and mismatched IDs")
 }
 

@@ -15376,7 +15376,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     guard save() else { queuedMessages.removeLast(); throw StorageError(description: status.stringValue) }
                     if owns, audio?.playbackOnly == true, p.speakReply == true { spokenQueue.insert(id) }
                     updateComposerActions()
-                    if !replyActive { resumeQueued() }
+                    if !replyActive { drainQueue() }
                     return ["accepted":id.uuidString]
                 }
                 guard beginSession() else { throw StorageError(description: status.stringValue) }
@@ -15964,7 +15964,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             guard save() else { queuedMessages.removeLast(); input.stringValue = text; pendingCapture = oldCapture; selections = oldSelections; return }
             if speakReplies { spokenQueue.insert(queued.id) }
             updateComposerActions()
-            if !replyActive { resumeQueued() }
+            if !replyActive { drainQueue() }
             return
         }
         if phase == .recording { discardPendingSpeech() }
